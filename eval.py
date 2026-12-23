@@ -1,0 +1,252 @@
+import argparse
+import difflib
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import tempfile
+from pathlib import Path
+
+from harness import DEFAULT_MODEL, run_agent
+
+COPY_IGNORE = shutil.ignore_patterns(
+    ".git",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    "build",
+    "*.egg-info",
+    ".claude",
+    ".cursor",
+)
+
+BASELINE_TOKENS_IN = {"pj_01": 9792, "pj_02": 20248}
+
+
+def _attach_venv(repo: Path, workdir: Path) -> None:
+    candidates = [
+        repo / ".venv",
+        Path("/Users/aleksejzaharcenko/work/pyjobkit/.venv"),
+    ]
+    for src in candidates:
+        if src.is_dir():
+            dest = workdir / ".venv"
+            if dest.exists() or dest.is_symlink():
+                dest.unlink()
+            dest.symlink_to(src.resolve())
+            return
+
+
+def _apply_patches(workdir: Path, patches: list[dict]) -> None:
+    for patch in patches:
+        path = workdir / patch["path"]
+        text = path.read_text(encoding="utf-8")
+        old = patch["old"]
+        new = patch["new"]
+        count = text.count(old)
+        if count != 1:
+            raise RuntimeError(f"patch {patch['path']!r} matched {count} times")
+        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+def _snapshot_py(workdir: Path) -> dict[str, str]:
+    snap = {}
+    for path in workdir.rglob("*.py"):
+        if any(part.startswith(".") or part == "__pycache__" for part in path.parts):
+            continue
+        rel = str(path.relative_to(workdir))
+        snap[rel] = path.read_text(encoding="utf-8", errors="replace")
+    return snap
+
+
+def _patch_diff_chars(before: dict[str, str], after: dict[str, str]) -> int:
+    chunks = []
+    for rel in sorted(set(before) | set(after)):
+        a = before.get(rel, "").splitlines(keepends=True)
+        b = after.get(rel, "").splitlines(keepends=True)
+        if a == b:
+            continue
+        chunks.append(
+            "".join(
+                difflib.unified_diff(a, b, fromfile=f"a/{rel}", tofile=f"b/{rel}", n=2)
+            )
+        )
+    return sum(len(c) for c in chunks)
+
+
+def _percentile(values: list[float], p: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return round(ordered[0], 2)
+    idx = (len(ordered) - 1) * p
+    lo = int(idx)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = idx - lo
+    return round(ordered[lo] * (1.0 - frac) + ordered[hi] * frac, 2)
+
+
+def _fail_reason(passed: bool, hit_max_turns: bool) -> str | None:
+    if passed:
+        return None
+    if hit_max_turns:
+        return "max_turns"
+    return "wrong_patch"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", required=True, help="Path to pyjobkit checkout")
+    ap.add_argument("--tasks", required=True, help="JSONL file with {id, prompt, verify_cmd}")
+    ap.add_argument("--out", default="./eval_out")
+    ap.add_argument("--base-url", default="http://192.168.88.52:8080/v1")
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--attempts", type=int, default=3)
+    ap.add_argument("--max-turns", type=int, default=12)
+    ap.add_argument(
+        "--compact",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Rewrite older read/grep/bash tool outputs (v2 default; --no-compact keeps history append-only)",
+    )
+    args = ap.parse_args()
+
+    repo = Path(args.repo).resolve()
+    out_dir = Path(args.out)
+    traces_dir = out_dir / "traces"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    traces_dir.mkdir(parents=True, exist_ok=True)
+    runs_path = out_dir / "runs.jsonl"
+    tasks = [json.loads(line) for line in Path(args.tasks).read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    results = []
+    with runs_path.open("w", encoding="utf-8") as fout:
+        for t in tasks:
+            for att in range(1, args.attempts + 1):
+                with tempfile.TemporaryDirectory(prefix="h_eval_") as tmp:
+                    wd = (Path(tmp) / "repo").resolve()
+                    shutil.copytree(repo, wd, ignore=COPY_IGNORE)
+                    _attach_venv(repo, wd)
+                    _apply_patches(wd, t.get("patches") or [])
+                    before = _snapshot_py(wd)
+                    trace_path = traces_dir / f"{t['id']}_att{att}.jsonl"
+                    res = run_agent(
+                        wd,
+                        t["prompt"],
+                        base_url=args.base_url,
+                        model=args.model,
+                        max_turns=args.max_turns,
+                        trace_path=trace_path,
+                        compact=args.compact,
+                    )
+                    after = _snapshot_py(wd)
+                    chk = subprocess.run(
+                        ["bash", "-c", t["verify_cmd"]],
+                        cwd=str(wd),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=120,
+                        env={
+                            **os.environ,
+                            "PATH": f"{wd / '.venv' / 'bin'}:{os.environ.get('PATH', '')}",
+                        },
+                    )
+                    passed = chk.returncode == 0
+                    row = {
+                        "task_id": t["id"],
+                        "attempt": att,
+                        "passed": passed,
+                        "turns": res["turns"],
+                        "tokens_in": res["tokens_in"],
+                        "tokens_out": res["tokens_out"],
+                        "latency_s": res["latency_s"],
+                        "anti_collapse_hits": res["anti_collapse_hits"],
+                        "patch_diff_chars": _patch_diff_chars(before, after),
+                        "cached_tokens": res.get("cached_tokens", 0),
+                        "cached_tokens_present": bool(res.get("cached_tokens_present")),
+                        "compacted_turns": res.get("compacted_turns", 0),
+                        "fail_reason": _fail_reason(passed, bool(res.get("hit_max_turns"))),
+                    }
+                    results.append(row)
+                    fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    fout.flush()
+                    print(
+                        f"{t['id']} att={att}: passed={row['passed']} turns={row['turns']} "
+                        f"tok={row['tokens_in']}+{row['tokens_out']} t={row['latency_s']}s "
+                        f"cached={row['cached_tokens']} fail={row['fail_reason']}"
+                    )
+
+    total = len(results)
+    passed_n = sum(1 for r in results if r["passed"])
+    latencies = [float(r["latency_s"]) for r in results]
+    fails = [r for r in results if not r["passed"]]
+    fail_max = sum(1 for r in fails if r["fail_reason"] == "max_turns")
+    fail_patch = sum(1 for r in fails if r["fail_reason"] == "wrong_patch")
+
+    by_attempt = {}
+    for att in range(1, args.attempts + 1):
+        subset = [r for r in results if r["attempt"] == att]
+        n = len(subset)
+        by_attempt[str(att)] = {
+            "trials": n,
+            "passed": sum(1 for r in subset if r["passed"]),
+            "pass_rate": round(100.0 * sum(1 for r in subset if r["passed"]) / n, 2) if n else 0.0,
+        }
+
+    by_task = {}
+    for t in tasks:
+        subset = [r for r in results if r["task_id"] == t["id"]]
+        n = len(subset)
+        by_task[t["id"]] = {
+            "passed": sum(1 for r in subset if r["passed"]),
+            "attempts": n,
+            "pass_rate": round(100.0 * sum(1 for r in subset if r["passed"]) / n, 2) if n else 0.0,
+            "avg_turns": round(sum(r["turns"] for r in subset) / n, 2) if n else 0.0,
+            "avg_tokens_in": round(sum(r["tokens_in"] for r in subset) / n, 1) if n else 0.0,
+            "avg_tokens_out": round(sum(r["tokens_out"] for r in subset) / n, 1) if n else 0.0,
+            "avg_latency_s": round(sum(r["latency_s"] for r in subset) / n, 2) if n else 0.0,
+            "avg_cached_tokens": round(sum(r.get("cached_tokens", 0) for r in subset) / n, 1) if n else 0.0,
+        }
+
+    after_tokens = {
+        tid: by_task[tid]["avg_tokens_in"]
+        for tid in ("pj_01", "pj_02")
+        if tid in by_task
+    }
+    summary = {
+        "model": args.model,
+        "base_url": args.base_url,
+        "attempts": args.attempts,
+        "compact": bool(args.compact),
+        "total_trials": total,
+        "pass_rate": round(100.0 * passed_n / total, 2) if total else 0.0,
+        "pass_rate_by_attempt": by_attempt,
+        "avg_turns": round(sum(r["turns"] for r in results) / total, 2) if total else 0.0,
+        "avg_tokens_in": round(sum(r["tokens_in"] for r in results) / total, 1) if total else 0.0,
+        "avg_tokens_out": round(sum(r["tokens_out"] for r in results) / total, 1) if total else 0.0,
+        "avg_latency_s": round(sum(r["latency_s"] for r in results) / total, 2) if total else 0.0,
+        "p50_latency_s": _percentile(latencies, 0.50),
+        "p95_latency_s": _percentile(latencies, 0.95),
+        "anti_collapse_hits": sum(int(r["anti_collapse_hits"]) for r in results),
+        "avg_cached_tokens": round(sum(int(r.get("cached_tokens", 0)) for r in results) / total, 1) if total else 0.0,
+        "cached_tokens_present": any(r.get("cached_tokens_present") for r in results),
+        "cached_tokens_gt0_trials": sum(1 for r in results if int(r.get("cached_tokens", 0)) > 0),
+        "compacted_turns": sum(int(r.get("compacted_turns", 0)) for r in results),
+        "fail_max_turns": fail_max,
+        "fail_wrong_patch": fail_patch,
+        "fail_max_turns_share": round(100.0 * fail_max / len(fails), 2) if fails else 0.0,
+        "fail_wrong_patch_share": round(100.0 * fail_patch / len(fails), 2) if fails else 0.0,
+        "tokens_in_before_compress": BASELINE_TOKENS_IN,
+        "tokens_in_after_compress": after_tokens,
+        "by_task": by_task,
+        "latency_stdev_s": round(statistics.pstdev(latencies), 2) if len(latencies) > 1 else 0.0,
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

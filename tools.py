@@ -1,0 +1,238 @@
+import difflib
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+
+LOG_DIR = Path(tempfile.gettempdir()) / "harness_logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+# Static clip budgets: keep tool traces small without changing prompt/schema text.
+CLIP_BASH = 3800
+CLIP_READ = 3800
+CLIP_GREP = 3800
+CLIP_DIFF = 4000
+READ_DEFAULT_END = 120
+GREP_MAX_HITS = 20
+GREP_LINE_CHARS = 120
+
+
+def _clip_output(text: str, max_chars: int = CLIP_BASH, tag: str = "bash") -> str:
+    if len(text) <= max_chars:
+        return text
+    log_path = LOG_DIR / f"{tag}_{uuid.uuid4().hex[:8]}.log"
+    log_path.write_text(text, encoding="utf-8", errors="replace")
+    head = int(max_chars * 0.33)
+    tail = max_chars - head
+    return (
+        f"{text[:head]}\n"
+        f"\n... [truncated {len(text) - max_chars} chars; full log: {log_path}] ...\n\n"
+        f"{text[-tail:]}"
+    )
+
+
+def _resolve(workdir: Path, rel_path: str) -> Path:
+    p = (workdir / rel_path).resolve()
+    if workdir.resolve() not in p.parents and p != workdir.resolve():
+        raise ValueError(f"path escapes workdir: {rel_path}")
+    return p
+
+
+def _bash_env(workdir: Path) -> dict:
+    env = os.environ.copy()
+    venv_bin = workdir / ".venv" / "bin"
+    if venv_bin.is_dir():
+        env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
+        env["VIRTUAL_ENV"] = str(workdir / ".venv")
+    return env
+
+
+def tool_bash(workdir: Path, command: str, timeout: int = 120) -> str:
+    workdir = workdir.resolve()
+    try:
+        proc = subprocess.Popen(
+            ["bash", "-c", command],
+            cwd=str(workdir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+            env=_bash_env(workdir),
+        )
+        out, _ = proc.communicate(timeout=timeout)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, _ = proc.communicate()
+        return f"[timeout after {timeout}s]\n{_clip_output(out or '', max_chars=CLIP_BASH, tag='timeout')}"
+    return f"[exit={rc}]\n{_clip_output(out or '', max_chars=CLIP_BASH, tag='bash')}"
+
+
+def tool_read(workdir: Path, path: str, start_line: int = 1, end_line: int = READ_DEFAULT_END) -> str:
+    workdir = workdir.resolve()
+    p = _resolve(workdir, path)
+    if not p.is_file():
+        return f"[error] file not found: {path}"
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    s = max(1, int(start_line))
+    e = min(len(lines), int(end_line))
+    numbered = [f"{i}: {lines[i - 1]}" for i in range(s, e + 1)]
+    return f"[{path}:{s}-{e}/{len(lines)}]\n" + _clip_output(
+        "\n".join(numbered), max_chars=CLIP_READ, tag="read"
+    )
+
+
+def tool_edit(workdir: Path, path: str, old_string: str, new_string: str) -> str:
+    workdir = workdir.resolve()
+    p = _resolve(workdir, path)
+    if not p.is_file():
+        return f"[error] file not found: {path}"
+    text = p.read_text(encoding="utf-8", errors="replace")
+    count = text.count(old_string)
+    if count == 0:
+        return f"[error] old_string not found in {path}"
+    if count > 1:
+        return f"[error] old_string matched {count} times in {path}; make it unique"
+    updated = text.replace(old_string, new_string, 1)
+    p.write_text(updated, encoding="utf-8")
+    diff = "".join(
+        difflib.unified_diff(
+            text.splitlines(keepends=True),
+            updated.splitlines(keepends=True),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            n=2,
+        )
+    )
+    return f"[edited {path}]\n{_clip_output(diff, max_chars=CLIP_DIFF, tag='diff')}"
+
+
+def tool_grep(workdir: Path, pattern: str, path: str = ".") -> str:
+    workdir = workdir.resolve()
+    target = _resolve(workdir, path)
+    try:
+        rx = re.compile(pattern)
+    except re.error as exc:
+        return f"[error] invalid regex: {exc}"
+    hits = []
+    truncated = False
+    files = [target] if target.is_file() else sorted(target.rglob("*.py"))
+    for f in files:
+        if any(part.startswith(".") or part == "__pycache__" for part in f.parts):
+            continue
+        rel = f.resolve().relative_to(workdir)
+        for i, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if rx.search(line):
+                snippet = line.strip()
+                if len(snippet) > GREP_LINE_CHARS:
+                    snippet = snippet[:GREP_LINE_CHARS] + "..."
+                hits.append(f"{rel}:{i}: {snippet}")
+                if len(hits) >= GREP_MAX_HITS:
+                    truncated = True
+                    break
+        if truncated:
+            break
+    if not hits:
+        text = "[no matches]"
+    else:
+        text = "\n".join(hits)
+        if truncated:
+            text += f"\n... [hit limit {GREP_MAX_HITS}; more matches omitted]"
+    return _clip_output(text, max_chars=CLIP_GREP, tag="grep")
+
+
+TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command in repo root.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a narrow line range around the target (start_line/end_line); avoid reading whole files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "description": "Replace unique old_string with new_string; returns unified diff.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                },
+                "required": ["path", "old_string", "new_string"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep",
+            "description": "Regex search across .py files.",
+            "parameters": {
+                "type": "object",
+                "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+                "required": ["pattern"],
+            },
+        },
+    },
+]
+
+
+def dispatch_tool(workdir: Path, name: str, args: dict) -> str:
+    workdir = Path(workdir).resolve()
+    try:
+        return _dispatch_tool(workdir, name, args)
+    except Exception as exc:
+        return f"[error] {type(exc).__name__}: {exc}"
+
+
+def _dispatch_tool(workdir: Path, name: str, args: dict) -> str:
+    if name == "bash":
+        return tool_bash(workdir, args.get("command") or args.get("cmd", ""))
+    if name == "read":
+        return tool_read(
+            workdir,
+            args.get("path") or args.get("file_path", ""),
+            args.get("start_line", 1),
+            args.get("end_line", READ_DEFAULT_END),
+        )
+    if name == "edit":
+        return tool_edit(
+            workdir,
+            args.get("path") or args.get("file_path", ""),
+            args.get("old_string", ""),
+            args.get("new_string", ""),
+        )
+    if name == "grep":
+        return tool_grep(workdir, args.get("pattern", ""), args.get("path", "."))
+    return f"[error] unknown tool: {name}"

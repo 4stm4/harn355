@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+eval_out/
+eval_out_v1_baseline/
+eval_out_v2_compaction/
+eval_src/
+hf_stage/
+*.log
+*.jsonl
+!tasks.jsonl
