@@ -6,8 +6,8 @@ Minimal stdlib-only Python coding-agent harness. It talks to an OpenAI-compatibl
 
 | file | role |
 |---|---|
-| `tools.py` | Four tools: `bash`, `read`, `edit`, `grep`. `edit` returns a unified diff. `read` defaults to 120 lines. `grep` keeps at most 20 hits and 120 characters per line. Long tool output is clipped. |
-| `harness.py` | Agent loop, static system prompt, anti-collapse on a repeated error signature, and optional compaction of older `read`/`grep`/`bash` results. |
+| `tools.py` | Four tools: `bash`, `read`, `edit`, `grep`. `edit` returns a unified diff. `read` defaults to 120 lines and, when clipped, returns a contiguous prefix plus the next `start_line`. `grep` keeps at most 20 hits and 120 characters per line. Long tool output is clipped. If `pytest`/`unittest` is piped to `head` or `tail`, `bash` appends a warning that the exit code may be lost. |
+| `harness.py` | Agent loop, static system prompt, anti-collapse on a repeated error signature, an edit-miss hint with nearby source lines, and compaction of older `read`/`grep`/`bash` results. The latest `read` of a file that was edited or named in the last traceback stays uncompacted. |
 | `eval.py` | Copies a repo, applies per-task patches, runs the agent, and writes `runs.jsonl` / `summary.json`. |
 | `convert_swebench.py` | Converts SWE-bench Lite JSONL into the `tasks.jsonl` shape (`id`, `repo`, `base_commit`, `prompt`, `verify_cmd`). |
 | `tasks.jsonl` | Twelve isolated pyjobkit smoke tasks. |
@@ -17,6 +17,10 @@ Default profile is **v2**: grep/read limits plus compaction of `read`/`grep`/`ba
 Anti-collapse: if the same tool error repeats twice, the harness appends a short instruction to re-read or change strategy.
 
 No third-party Python packages.
+
+```bash
+python3 -m unittest test_harn355.py
+```
 
 ## Run
 

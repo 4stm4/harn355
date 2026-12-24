@@ -50,8 +50,25 @@ def _bash_env(workdir: Path) -> dict:
     return env
 
 
+def _pytest_piped_head_tail(command: str) -> bool:
+    if not re.search(r"\b(pytest|unittest)\b", command):
+        return False
+    return bool(re.search(r"\|\s*(head|tail)\b", command))
+
+
+def _pipe_exit_warning(command: str) -> str:
+    if not _pytest_piped_head_tail(command):
+        return ""
+    return (
+        "\n[warn] pytest/unittest is piped to head/tail; "
+        "exit code may come from head/tail rather than the test runner "
+        "(pipefail is off)"
+    )
+
+
 def tool_bash(workdir: Path, command: str, timeout: int = 120) -> str:
     workdir = workdir.resolve()
+    warn = _pipe_exit_warning(command)
     try:
         proc = subprocess.Popen(
             ["bash", "-c", command],
@@ -71,8 +88,27 @@ def tool_bash(workdir: Path, command: str, timeout: int = 120) -> str:
         except ProcessLookupError:
             pass
         out, _ = proc.communicate()
-        return f"[timeout after {timeout}s]\n{_clip_output(out or '', max_chars=CLIP_BASH, tag='timeout')}"
-    return f"[exit={rc}]\n{_clip_output(out or '', max_chars=CLIP_BASH, tag='bash')}"
+        return (
+            f"[timeout after {timeout}s]\n"
+            f"{_clip_output(out or '', max_chars=CLIP_BASH, tag='timeout')}"
+            f"{warn}"
+        )
+    return f"[exit={rc}]\n{_clip_output(out or '', max_chars=CLIP_BASH, tag='bash')}{warn}"
+
+
+def _read_prefix(numbered: list[str], max_chars: int) -> list[str]:
+    kept: list[str] = []
+    size = 0
+    for line in numbered:
+        add = len(line) + (1 if kept else 0)
+        if kept and size + add > max_chars:
+            break
+        if not kept and len(line) > max_chars:
+            kept.append(line[:max_chars])
+            break
+        kept.append(line)
+        size += add
+    return kept
 
 
 def tool_read(workdir: Path, path: str, start_line: int = 1, end_line: int = READ_DEFAULT_END) -> str:
@@ -81,11 +117,23 @@ def tool_read(workdir: Path, path: str, start_line: int = 1, end_line: int = REA
     if not p.is_file():
         return f"[error] file not found: {path}"
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    requested_end = int(end_line)
     s = max(1, int(start_line))
-    e = min(len(lines), int(end_line))
+    e = min(len(lines), requested_end)
+    if s > e:
+        return f"[{path}:{s}-{e}/{len(lines)}]\n"
     numbered = [f"{i}: {lines[i - 1]}" for i in range(s, e + 1)]
-    return f"[{path}:{s}-{e}/{len(lines)}]\n" + _clip_output(
-        "\n".join(numbered), max_chars=CLIP_READ, tag="read"
+    body = "\n".join(numbered)
+    if len(body) <= CLIP_READ:
+        return f"[{path}:{s}-{e}/{len(lines)}]\n{body}"
+    kept = _read_prefix(numbered, CLIP_READ)
+    last_line = s + len(kept) - 1
+    shown = "\n".join(kept)
+    return (
+        f"[{path}:{s}-{last_line}/{len(lines)}]\n"
+        f"{shown}\n"
+        f"[truncated at line {last_line} of requested {requested_end}; "
+        f"call read start_line={last_line + 1}]"
     )
 
 

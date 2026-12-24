@@ -1,6 +1,9 @@
+import difflib
 import hashlib
 import json
+import re
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -15,6 +18,11 @@ SYSTEM_PROMPT = (
 DEFAULT_MODEL = "4stm4/Muse-Glimmer-1.5-27B-Text-EN-RU-MLX-4bit"
 COMPACT_KEEP_TURNS = 2
 COMPACT_TOOLS = frozenset({"read", "grep", "bash"})
+CHAT_TIMEOUT_S = 600
+CHAT_RETRIES = 2
+EDIT_HINT_RADIUS = 25
+_PY_PATH_RE = re.compile(r"([\w./-]+\.py)")
+_TRACEBACK_MARKERS = ("Traceback", "FAILURES", "AssertionError", "FAILED")
 
 
 def _post_chat(base_url: str, model: str, messages: list, temperature: float, api_key: str) -> dict:
@@ -34,8 +42,18 @@ def _post_chat(base_url: str, model: str, messages: list, temperature: float, ap
             "Authorization": f"Bearer {api_key}",
         },
     )
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    last_exc: Exception | None = None
+    for attempt in range(1, CHAT_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=CHAT_TIMEOUT_S) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (TimeoutError, urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            if attempt >= CHAT_RETRIES:
+                break
+            time.sleep(2)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _cached_tokens(usage: dict) -> int | None:
@@ -48,13 +66,90 @@ def _cached_tokens(usage: dict) -> int | None:
         return None
 
 
-def _compact_messages(messages: list, current_turn: int, tool_meta: dict) -> tuple[list, int, int]:
+def _norm_repo_path(path: str) -> str:
+    text = str(path or "").replace("\\", "/")
+    for marker in ("pyjobkit/", "tests/"):
+        idx = text.find(marker)
+        if idx >= 0:
+            return text[idx:]
+    return text.lstrip("./")
+
+
+def _traceback_paths(text: str) -> set[str]:
+    found: set[str] = set()
+    for match in _PY_PATH_RE.finditer(text or ""):
+        found.add(_norm_repo_path(match.group(1)))
+    return found
+
+
+def _looks_like_traceback(text: str) -> bool:
+    return any(marker in (text or "") for marker in _TRACEBACK_MARKERS)
+
+
+def _edit_miss_hint(workdir: Path, path: str, old_string: str) -> str:
+    target = (workdir / path).resolve()
+    if workdir.resolve() not in target.parents and target != workdir.resolve():
+        return ""
+    if not target.is_file():
+        return ""
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not lines:
+        return ""
+    needles = [ln.strip() for ln in (old_string or "").splitlines() if ln.strip()]
+    if not needles:
+        needles = [(old_string or "").strip()]
+    best_idx = 0
+    best_score = -1.0
+    for idx, line in enumerate(lines):
+        score = max(difflib.SequenceMatcher(None, needle, line.strip()).ratio() for needle in needles)
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    start = max(1, best_idx + 1 - EDIT_HINT_RADIUS)
+    end = min(len(lines), best_idx + 1 + EDIT_HINT_RADIUS)
+    snippet = "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
+    return (
+        f"\n[edit-hint] closest match around line {best_idx + 1} "
+        f"(score={best_score:.2f}); read {path} lines {start}-{end}:\n"
+        f"{snippet}"
+    )
+
+
+def _protected_read_ids(
+    tool_meta: dict,
+    edited_files: set[str],
+    traceback_files: set[str],
+) -> set[str]:
+    protected_paths = {_norm_repo_path(p) for p in (edited_files | traceback_files) if p}
+    latest: dict[str, tuple[int, int, str]] = {}
+    for seq, (tool_id, meta) in enumerate(tool_meta.items()):
+        if meta.get("tool") != "read":
+            continue
+        path = _norm_repo_path(meta.get("path") or "")
+        if path not in protected_paths:
+            continue
+        prev = latest.get(path)
+        key = (int(meta.get("turn") or 0), seq, tool_id)
+        if prev is None or key[:2] >= prev[:2]:
+            latest[path] = key
+    return {item[2] for item in latest.values()}
+
+
+def _compact_messages(
+    messages: list,
+    current_turn: int,
+    tool_meta: dict,
+    protected_read_ids: set[str] | None = None,
+) -> tuple[list, int, int]:
     """Return a copy of messages with old read/grep/bash outputs folded.
 
     Full tool payloads stay for the last COMPACT_KEEP_TURNS completed turns.
     Edit diffs are never compacted. Original messages are left unchanged.
+    The latest read of a file that was edited or appeared in the last traceback
+    is also kept, even if that read is older than the keep window.
     """
     keep_from = current_turn - COMPACT_KEEP_TURNS
+    protected_read_ids = protected_read_ids or set()
     compacted = []
     raw_chars = 0
     compact_chars = 0
@@ -66,10 +161,17 @@ def _compact_messages(messages: list, current_turn: int, tool_meta: dict) -> tup
             continue
         meta = tool_meta.get(msg.get("tool_call_id"))
         content = msg.get("content") or ""
+        tool_id = msg.get("tool_call_id")
+        keep_protected_read = (
+            meta
+            and meta.get("tool") == "read"
+            and tool_id in protected_read_ids
+        )
         if (
             meta
             and meta["tool"] in COMPACT_TOOLS
             and meta["turn"] < keep_from
+            and not keep_protected_read
         ):
             folded = {
                 "role": "tool",
@@ -130,12 +232,17 @@ def run_agent(
     tool_meta = {}
     cached_tokens_present = False
     compacted_turns = 0
+    edited_files: set[str] = set()
+    traceback_files: set[str] = set()
 
     for turn in range(1, max_turns + 1):
         turns = turn
         turn_t0 = time.monotonic()
         if compact:
-            send_messages, raw_chars, compact_chars = _compact_messages(messages, turn, tool_meta)
+            protected = _protected_read_ids(tool_meta, edited_files, traceback_files)
+            send_messages, raw_chars, compact_chars = _compact_messages(
+                messages, turn, tool_meta, protected
+            )
         else:
             # Append-only history: send the original messages so prefix/KV-cache stays valid.
             send_messages = messages
@@ -189,6 +296,18 @@ def run_agent(
             except json.JSONDecodeError:
                 args = {}
             out = dispatch_tool(workdir, fn, args)
+            path = args.get("path") or args.get("file_path") or ""
+            if fn == "edit" and path:
+                edited_files.add(_norm_repo_path(path))
+                if "old_string not found" in out:
+                    hint = _edit_miss_hint(workdir, path, args.get("old_string", ""))
+                    if hint:
+                        out += hint
+            if fn == "bash":
+                if _looks_like_traceback(out):
+                    traceback_files = _traceback_paths(out)
+                elif out.startswith("[exit=0]"):
+                    traceback_files = set()
             anti_collapse = False
 
             # Анти-коллапс по повторяющейся ошибке
@@ -211,7 +330,12 @@ def run_agent(
                 repeat_err_count = 0
 
             messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out})
-            tool_meta[tc["id"]] = {"turn": turn, "tool": fn, "raw_len": len(out)}
+            tool_meta[tc["id"]] = {
+                "turn": turn,
+                "tool": fn,
+                "raw_len": len(out),
+                "path": path,
+            }
             _append_trace(
                 trace_path,
                 {
