@@ -88,12 +88,54 @@ def _percentile(values: list[float], p: float) -> float:
     return round(ordered[lo] * (1.0 - frac) + ordered[hi] * frac, 2)
 
 
-def _fail_reason(passed: bool, hit_max_turns: bool) -> str | None:
+def _fail_reason(
+    passed: bool,
+    hit_max_turns: bool,
+    *,
+    tool_error: bool = False,
+    patch_diff_chars: int = 0,
+) -> str | None:
     if passed:
         return None
+    if tool_error and patch_diff_chars == 0:
+        return "tool_error"
     if hit_max_turns:
         return "max_turns"
     return "wrong_patch"
+
+
+def _trace_tool_error(trace_path: Path) -> bool:
+    if not trace_path.is_file():
+        return False
+    for line in trace_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        preview = str(row.get("response_preview") or "")
+        if preview.startswith("[error]") or preview.startswith("[timeout"):
+            return True
+    return False
+
+
+def _host_state(base_url: str) -> dict:
+    state = {
+        "ts": __import__("datetime").datetime.now().astimezone().isoformat(timespec="seconds"),
+        "loadavg": list(os.getloadavg()),
+        "base_url": base_url,
+        "server_ok": False,
+        "model": None,
+    }
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/models", timeout=8) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        models = payload.get("data") or []
+        state["server_ok"] = True
+        state["model"] = models[0].get("id") if models else None
+    except Exception as exc:
+        state["server_error"] = f"{type(exc).__name__}: {exc}"
+    return state
 
 
 def main() -> None:
@@ -121,10 +163,35 @@ def main() -> None:
     runs_path = out_dir / "runs.jsonl"
     tasks = [json.loads(line) for line in Path(args.tasks).read_text(encoding="utf-8").splitlines() if line.strip()]
 
+    start_path = out_dir / "host_state_start.json"
+    host_state_now = _host_state(args.base_url)
+    host_state_resume = None
+    if start_path.is_file():
+        host_state_start = json.loads(start_path.read_text(encoding="utf-8"))
+        host_state_resume = host_state_now
+    else:
+        host_state_start = host_state_now
+        start_path.write_text(json.dumps(host_state_start, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print("host_state_start", json.dumps(host_state_start, ensure_ascii=False))
+    if host_state_resume is not None:
+        print("host_state_resume", json.dumps(host_state_resume, ensure_ascii=False))
+
     results = []
-    with runs_path.open("w", encoding="utf-8") as fout:
+    done = set()
+    if runs_path.is_file():
+        for line in runs_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            results.append(row)
+            done.add((row["task_id"], int(row["attempt"])))
+    mode = "a" if results else "w"
+    with runs_path.open(mode, encoding="utf-8") as fout:
         for t in tasks:
             for att in range(1, args.attempts + 1):
+                if (t["id"], att) in done:
+                    print(f"{t['id']} att={att}: skip (already recorded)")
+                    continue
                 with tempfile.TemporaryDirectory(prefix="h_eval_") as tmp:
                     wd = (Path(tmp) / "repo").resolve()
                     shutil.copytree(repo, wd, ignore=COPY_IGNORE)
@@ -132,44 +199,73 @@ def main() -> None:
                     _apply_patches(wd, t.get("patches") or [])
                     before = _snapshot_py(wd)
                     trace_path = traces_dir / f"{t['id']}_att{att}.jsonl"
-                    res = run_agent(
-                        wd,
-                        t["prompt"],
-                        base_url=args.base_url,
-                        model=args.model,
-                        max_turns=args.max_turns,
-                        trace_path=trace_path,
-                        compact=args.compact,
-                    )
-                    after = _snapshot_py(wd)
-                    chk = subprocess.run(
-                        ["bash", "-c", t["verify_cmd"]],
-                        cwd=str(wd),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        timeout=120,
-                        env={
-                            **os.environ,
-                            "PATH": f"{wd / '.venv' / 'bin'}:{os.environ.get('PATH', '')}",
-                        },
-                    )
-                    passed = chk.returncode == 0
-                    row = {
-                        "task_id": t["id"],
-                        "attempt": att,
-                        "passed": passed,
-                        "turns": res["turns"],
-                        "tokens_in": res["tokens_in"],
-                        "tokens_out": res["tokens_out"],
-                        "latency_s": res["latency_s"],
-                        "anti_collapse_hits": res["anti_collapse_hits"],
-                        "patch_diff_chars": _patch_diff_chars(before, after),
-                        "cached_tokens": res.get("cached_tokens", 0),
-                        "cached_tokens_present": bool(res.get("cached_tokens_present")),
-                        "compacted_turns": res.get("compacted_turns", 0),
-                        "fail_reason": _fail_reason(passed, bool(res.get("hit_max_turns"))),
-                    }
+                    try:
+                        res = run_agent(
+                            wd,
+                            t["prompt"],
+                            base_url=args.base_url,
+                            model=args.model,
+                            max_turns=args.max_turns,
+                            trace_path=trace_path,
+                            compact=args.compact,
+                        )
+                        after = _snapshot_py(wd)
+                        chk = subprocess.run(
+                            ["bash", "-c", t["verify_cmd"]],
+                            cwd=str(wd),
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            timeout=120,
+                            env={
+                                **os.environ,
+                                "PATH": f"{wd / '.venv' / 'bin'}:{os.environ.get('PATH', '')}",
+                            },
+                        )
+                        passed = chk.returncode == 0
+                        patch_diff_chars = _patch_diff_chars(before, after)
+                        tool_error = _trace_tool_error(trace_path)
+                        row = {
+                            "task_id": t["id"],
+                            "attempt": att,
+                            "passed": passed,
+                            "turns": res["turns"],
+                            "tokens_in": res["tokens_in"],
+                            "tokens_out": res["tokens_out"],
+                            "latency_s": res["latency_s"],
+                            "anti_collapse_hits": res["anti_collapse_hits"],
+                            "patch_diff_chars": patch_diff_chars,
+                            "cached_tokens": res.get("cached_tokens", 0),
+                            "cached_tokens_present": bool(res.get("cached_tokens_present")),
+                            "compacted_turns": res.get("compacted_turns", 0),
+                            "tool_error": tool_error,
+                            "fail_reason": _fail_reason(
+                                passed,
+                                bool(res.get("hit_max_turns")),
+                                tool_error=tool_error,
+                                patch_diff_chars=patch_diff_chars,
+                            ),
+                        }
+                    except Exception as exc:
+                        after = _snapshot_py(wd)
+                        patch_diff_chars = _patch_diff_chars(before, after)
+                        row = {
+                            "task_id": t["id"],
+                            "attempt": att,
+                            "passed": False,
+                            "turns": 0,
+                            "tokens_in": 0,
+                            "tokens_out": 0,
+                            "latency_s": 0.0,
+                            "anti_collapse_hits": 0,
+                            "patch_diff_chars": patch_diff_chars,
+                            "cached_tokens": 0,
+                            "cached_tokens_present": False,
+                            "compacted_turns": 0,
+                            "tool_error": True,
+                            "fail_reason": "tool_error",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
                     results.append(row)
                     fout.write(json.dumps(row, ensure_ascii=False) + "\n")
                     fout.flush()
@@ -185,6 +281,7 @@ def main() -> None:
     fails = [r for r in results if not r["passed"]]
     fail_max = sum(1 for r in fails if r["fail_reason"] == "max_turns")
     fail_patch = sum(1 for r in fails if r["fail_reason"] == "wrong_patch")
+    fail_tool = sum(1 for r in fails if r["fail_reason"] == "tool_error")
 
     by_attempt = {}
     for att in range(1, args.attempts + 1):
@@ -237,14 +334,20 @@ def main() -> None:
         "compacted_turns": sum(int(r.get("compacted_turns", 0)) for r in results),
         "fail_max_turns": fail_max,
         "fail_wrong_patch": fail_patch,
+        "fail_tool_error": fail_tool,
         "fail_max_turns_share": round(100.0 * fail_max / len(fails), 2) if fails else 0.0,
         "fail_wrong_patch_share": round(100.0 * fail_patch / len(fails), 2) if fails else 0.0,
+        "fail_tool_error_share": round(100.0 * fail_tool / len(fails), 2) if fails else 0.0,
+        "host_state_start": host_state_start,
+        "host_state_resume": host_state_resume,
+        "host_state_end": _host_state(args.base_url),
         "tokens_in_before_compress": BASELINE_TOKENS_IN,
         "tokens_in_after_compress": after_tokens,
         "by_task": by_task,
         "latency_stdev_s": round(statistics.pstdev(latencies), 2) if len(latencies) > 1 else 0.0,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("host_state_end", json.dumps(summary["host_state_end"], ensure_ascii=False))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
 

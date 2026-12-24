@@ -7,6 +7,9 @@ eval_out/
 eval_out_v1_baseline/
 eval_out_v2_compaction/
 eval_src/
+eval_src_hard/
+eval_out_hard/
+eval_out_hard_retest/
 hf_stage/
 *.log
 *.jsonl
