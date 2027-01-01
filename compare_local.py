@@ -58,10 +58,10 @@ def main():
             "--out", str(args.out / strategy), "--attempts", str(args.attempts),
             "--repo", str(REPO), "--tasks", str(TASKS),
         ]
-        if args.context_window is not None:
-            command.extend(["--context-window", str(args.context_window)])
-        if args.max_tokens is not None:
-            command.extend(["--max-tokens", str(args.max_tokens)])
+        for name in ("context_window", "max_tokens", "time_budget", "max_turns"):
+            value = getattr(args, name)
+            if value is not None:
+                command.extend(["--" + name.replace("_", "-"), str(value)])
         run = subprocess.run(command, stdout=sys.stderr, env=env)
         if run.returncode:
             parser.exit(1, f"Comparison paused at {strategy}. See evaluator output above.\n")

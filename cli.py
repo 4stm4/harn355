@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from harness import (
     DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, STRATEGIES, ModelError, __version__, run_agent,
+    turn_limit,
 )
 
 PROFILES = {
@@ -59,6 +60,10 @@ def add_request_args(parser: argparse.ArgumentParser) -> None:
                         help="total input and reply budget in tokens (default HLB_CONTEXT_WINDOW)")
     parser.add_argument("--max-tokens", type=positive_int, default=os.getenv("HLB_MAX_OUTPUT_TOKENS"),
                         help="reply limit per call (default HLB_MAX_OUTPUT_TOKENS or profile)")
+    parser.add_argument("--time-budget", type=positive_int, metavar="SECONDS",
+                        help="agent time budget per attempt, excluding the external verifier")
+    parser.add_argument("--max-turns", type=positive_int,
+                        help="hard turn cap (default 12, or 48 with --time-budget)")
 
 
 def resolve_api_key(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
@@ -86,7 +91,6 @@ def add_agent_args(parser: argparse.ArgumentParser) -> None:
                              "(checked plus batched lookups)")
     parser.add_argument("--model", help="override the profile's model ID")
     parser.add_argument("--reasoning-effort", help="send this reasoning_effort value to the server")
-    parser.add_argument("--max-turns", type=positive_int, default=12)
     parser.add_argument("--compact", action=argparse.BooleanOptionalAction, default=True,
                         help="compact older tool outputs (use --no-compact for append-only history)")
 
@@ -99,7 +103,10 @@ def agent_options(args: argparse.Namespace) -> dict:
             options[name] = value
     if args.context_window is not None:
         options["context_window"] = args.context_window
-    return dict(options, max_turns=args.max_turns, compact=args.compact, strategy=args.strategy)
+    if args.time_budget is not None:
+        options["time_budget"] = args.time_budget
+    turns = turn_limit(args.max_turns, args.time_budget)
+    return dict(options, max_turns=turns, compact=args.compact, strategy=args.strategy)
 
 
 def main() -> None:
@@ -121,6 +128,10 @@ def main() -> None:
                            api_key=api_key, **agent_options(args))
     except ModelError as exc:
         parser.exit(1, f"{exc}\n")
+    if result.get("hit_time_limit"):
+        parser.exit(124, "Agent time budget exhausted.\n")
+    if result.get("hit_output_limit"):
+        parser.exit(1, "Output limit reached without a complete response.\n")
     if result["hit_max_turns"]:
         parser.exit(1, "Turn limit reached without a final answer.\n")
     if args.strategy != "classic" and result["post_edit_shell"] in ("missing", "failed"):

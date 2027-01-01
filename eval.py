@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cli import add_agent_args, agent_options, positive_int, resolve_api_key
 from harness import ModelError, __version__, model_request, run_agent
-from tools import task_environment
+from tools import SOURCE_SUFFIXES, source_files, task_environment
 
 COPY_IGNORE = shutil.ignore_patterns(
     ".git",
@@ -25,7 +25,8 @@ COPY_IGNORE = shutil.ignore_patterns(
 )
 
 BASELINE_TOKENS_IN = {"pj_01": 9792, "pj_02": 20248}
-RUN_COUNTERS = ("model_calls", "tool_calls", "batch_turns", "reused_reads", "pre_stop_rejections")
+RUN_COUNTERS = ("model_calls", "tool_calls", "batch_turns", "reused_reads", "pre_stop_rejections",
+                "truncated_responses", "stalled_turns")
 
 
 def _attach_venv(repo: Path, workdir: Path) -> None:
@@ -46,13 +47,12 @@ def _apply_patches(workdir: Path, patches: list[dict]) -> None:
         path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
-def _snapshot_py(workdir: Path) -> dict[str, str]:
+def _snapshot_sources(workdir: Path) -> dict[str, str]:
     snap = {}
-    for path in workdir.rglob("*.py"):
-        if any(part.startswith(".") or part == "__pycache__" for part in path.parts):
-            continue
-        rel = str(path.relative_to(workdir))
-        snap[rel] = path.read_text(encoding="utf-8", errors="replace")
+    for path in source_files(workdir, suffixes=SOURCE_SUFFIXES | {".txt"}):
+        data = path.read_bytes()
+        if b"\0" not in data:
+            snap[str(path.relative_to(workdir))] = data.decode("utf-8", errors="replace")
     return snap
 
 
@@ -88,11 +88,17 @@ def _fail_reason(
     passed: bool,
     hit_max_turns: bool,
     *,
+    hit_time_limit: bool = False,
+    hit_output_limit: bool = False,
     tool_error: bool = False,
     patch_diff_chars: int = 0,
 ) -> str | None:
     if passed:
         return None
+    if hit_time_limit:
+        return "timeout"
+    if hit_output_limit:
+        return "output_limit"
     if hit_max_turns:
         return "max_turns"
     if tool_error and patch_diff_chars == 0:
@@ -219,13 +225,13 @@ def main() -> None:
                     shutil.copytree(repo, wd, ignore=COPY_IGNORE)
                     _attach_venv(repo, wd)
                     _apply_patches(wd, t.get("patches") or [])
-                    before = _snapshot_py(wd)
+                    before = _snapshot_sources(wd)
                     trace_path = traces_dir / f"{t['id']}_att{att}.jsonl"
                     if trace_path.is_symlink():
                         ap.error("trace path must not be a symlink")
                     try:
                         res = run_agent(wd, t["prompt"], trace_path=trace_path, api_key=api_key, **options)
-                        after = _snapshot_py(wd)
+                        after = _snapshot_sources(wd)
                         chk = subprocess.run(
                             ["bash", "-o", "pipefail", "-c", t["verify_cmd"]],
                             cwd=str(wd),
@@ -246,6 +252,8 @@ def main() -> None:
                             **{key: res[key] for key in RUN_COUNTERS},
                             "post_edit_shell": res["post_edit_shell"],
                             "hit_max_turns": res["hit_max_turns"],
+                            "hit_time_limit": bool(res.get("hit_time_limit")),
+                            "hit_output_limit": bool(res.get("hit_output_limit")),
                             "tokens_in": res["tokens_in"],
                             "tokens_out": res["tokens_out"],
                             "latency_s": res["latency_s"],
@@ -258,6 +266,8 @@ def main() -> None:
                             "fail_reason": _fail_reason(
                                 passed,
                                 bool(res.get("hit_max_turns")),
+                                hit_time_limit=bool(res.get("hit_time_limit")),
+                                hit_output_limit=bool(res.get("hit_output_limit")),
                                 tool_error=tool_error,
                                 patch_diff_chars=patch_diff_chars,
                             ),
@@ -267,7 +277,7 @@ def main() -> None:
                         reason = str(exc) if isinstance(exc, ModelError) else "verifier timeout"
                         ap.exit(1, f"{t['id']} att={att}: {reason}. Evaluation paused.\n")
                     except Exception as exc:
-                        after = _snapshot_py(wd)
+                        after = _snapshot_sources(wd)
                         patch_diff_chars = _patch_diff_chars(before, after)
                         row = {
                             "task_id": t["id"],
@@ -277,6 +287,8 @@ def main() -> None:
                             **dict.fromkeys(RUN_COUNTERS, 0),
                             "post_edit_shell": None,
                             "hit_max_turns": False,
+                            "hit_time_limit": False,
+                            "hit_output_limit": False,
                             "tokens_in": 0,
                             "tokens_out": 0,
                             "latency_s": 0.0,
@@ -302,9 +314,11 @@ def main() -> None:
     passed_n = sum(1 for r in results if r["passed"])
     latencies = [float(r["latency_s"]) for r in results]
     fails = [r for r in results if not r["passed"]]
-    fail_max = sum(1 for r in fails if r["fail_reason"] == "max_turns")
-    fail_patch = sum(1 for r in fails if r["fail_reason"] == "wrong_patch")
-    fail_tool = sum(1 for r in fails if r["fail_reason"] == "tool_error")
+    failures = {}
+    for reason in ("max_turns", "wrong_patch", "tool_error", "timeout", "output_limit"):
+        count = sum(r["fail_reason"] == reason for r in fails)
+        failures[f"fail_{reason}"] = count
+        failures[f"fail_{reason}_share"] = round(100.0 * count / len(fails), 2) if fails else 0.0
 
     by_attempt = {}
     for att in range(1, args.attempts + 1):
@@ -354,12 +368,7 @@ def main() -> None:
         "cached_tokens_present": any(r.get("cached_tokens_present") for r in results),
         "cached_tokens_gt0_trials": sum(1 for r in results if int(r.get("cached_tokens", 0)) > 0),
         "compacted_turns": sum(int(r.get("compacted_turns", 0)) for r in results),
-        "fail_max_turns": fail_max,
-        "fail_wrong_patch": fail_patch,
-        "fail_tool_error": fail_tool,
-        "fail_max_turns_share": round(100.0 * fail_max / len(fails), 2) if fails else 0.0,
-        "fail_wrong_patch_share": round(100.0 * fail_patch / len(fails), 2) if fails else 0.0,
-        "fail_tool_error_share": round(100.0 * fail_tool / len(fails), 2) if fails else 0.0,
+        **failures,
         "host_state_start": host_state_start,
         "host_state_resume": host_state_resume,
         "host_state_end": _host_state(options["base_url"], options["model"], api_key),
