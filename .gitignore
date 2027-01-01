@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+championship/.venv_harbor/
 .DS_Store
 eval_out/
 eval_out_v1_baseline/
@@ -10,7 +11,55 @@ eval_src/
 eval_src_hard/
 eval_out_hard/
 eval_out_hard_retest/
+eval_out_swebench_lite/
+eval_out_gw_*/
 hf_stage/
+swebench_cache/
+swebench_repos/
 *.log
 *.jsonl
 !tasks.jsonl
+*.zst
+*.stdout
+*.stderr
+
+# Secrets and local credentials
+.champ_key
+**/.champ_key
+container.env
+**/container.env
+
+# Championship and experiment results
+championship/experiments/
+championship/atif_smoke/
+championship/best_candidate.json
+championship/work/
+championship/progress.log
+experiments/**/trajectories/
+experiments/**/proxy_logs/
+experiments/**/logs/
+experiments/**/smoke/
+experiments/**/runs.jsonl
+experiments/**/experiment_manifest.json
+experiments/**/leaderboard.json
+experiments/**/LEADERBOARD.md
+experiments/**/COMPETITORS.md
+experiments/**/FROZEN_PROTOCOL.md
+
+# Competitor runtimes and local championship bundles
+experiments/**/bionic/
+experiments/**/vendors/
+
+# Reports and analysis outputs
+reports/
+community/
+ARCHITECTURE.md
+BASELINE.md
+COMPETITOR_ANALYSIS.md
+EXPERIMENT_INTEGRITY_AUDIT.md
+EXPERIMENT_REGISTRY.md
+FAILURE_ANALYSIS.md
+FINAL_REPORT.md
+LEADERBOARD_READINESS.md
+championship/*.md
+championship/docs/
