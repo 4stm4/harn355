@@ -29,26 +29,15 @@ swebench_repos/
 container.env
 **/container.env
 
-# Championship and experiment results
-championship/experiments/
-championship/atif_smoke/
-championship/best_candidate.json
-championship/work/
-championship/progress.log
-experiments/**/trajectories/
-experiments/**/proxy_logs/
-experiments/**/logs/
-experiments/**/smoke/
-experiments/**/runs.jsonl
-experiments/**/experiment_manifest.json
-experiments/**/leaderboard.json
-experiments/**/LEADERBOARD.md
-experiments/**/COMPETITORS.md
-experiments/**/FROZEN_PROTOCOL.md
+# Local championship and experiment trees. The published harness is the release sources.
+championship/
+experiments/
 
-# Competitor runtimes and local championship bundles
-experiments/**/bionic/
-experiments/**/vendors/
+# Local research adapters that are not part of the harn355 release
+continuous_candidate_adapter.py
+test_continuous_candidate_adapter.py
+experiment_fingerprint.py
+test_experiment_integrity.py
 
 # Reports and analysis outputs
 reports/
@@ -61,5 +50,3 @@ EXPERIMENT_REGISTRY.md
 FAILURE_ANALYSIS.md
 FINAL_REPORT.md
 LEADERBOARD_READINESS.md
-championship/*.md
-championship/docs/
