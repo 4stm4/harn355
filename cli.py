@@ -1,10 +1,11 @@
 """Run a coding task in a working directory or share model settings with eval.py."""
 
 import argparse
+import sys
 from pathlib import Path
 
 from harness import (
-    DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, ModelError, __version__, run_agent,
+    DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, STRATEGIES, ModelError, __version__, run_agent,
 )
 
 PROFILES = {
@@ -34,6 +35,9 @@ def add_agent_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--version", action="version", version=f"harn355 {__version__}")
     parser.add_argument("--profile", choices=PROFILES, default="v2",
                         help="use v2 (default) or local Qwen on port 11435")
+    parser.add_argument("--strategy", choices=STRATEGIES, default="classic",
+                        help="classic (default), checked (post-edit reminder), or efficient "
+                             "(checked plus batched lookups)")
     parser.add_argument("--base-url", help="OpenAI-compatible API root including /v1")
     parser.add_argument("--model", help="override the profile's model ID")
     parser.add_argument("--max-tokens", type=positive_int, help="output token limit per model call")
@@ -50,7 +54,7 @@ def agent_options(args: argparse.Namespace) -> dict:
         if value is not None:
             options[name] = value
     options["base_url"] = options["base_url"].rstrip("/")
-    return dict(options, max_turns=args.max_turns, compact=args.compact)
+    return dict(options, max_turns=args.max_turns, compact=args.compact, strategy=args.strategy)
 
 
 def main() -> None:
@@ -72,6 +76,8 @@ def main() -> None:
         parser.exit(1, f"{exc}\n")
     if result["hit_max_turns"]:
         parser.exit(1, "Turn limit reached without a final answer.\n")
+    if args.strategy != "classic" and result["post_edit_shell"] in ("missing", "failed"):
+        print("Warning: no successful final shell check after editing.", file=sys.stderr)
     print(result["final_text"])
 
 

@@ -21,3 +21,11 @@ E36+E37 used 43.5% fewer model calls and 51.8% fewer input tokens per attempt th
 One important change affected verification. E36 accepted a successful shell command after an edit even if the command did not run a test. Rejected stops fell from 270 in E35 to zero in both shortlisted profiles. A successful command alone cannot establish that tests ran. The external verifier supplied the scores above.
 
 The small synthetic set repeats task templates. Screening and confirmation share tasks. The holdout stayed closed, and transfer to new tasks remains unmeasured.
+
+### Relevance to v0.3.0
+
+The public implementation draws on the reported E36 shell check and E37 batching behavior. Its `classic` baseline already accepts the first final answer. The 270 rejected stops measured for E35 therefore cannot be assumed for `classic`. Use fresh, matched runs to measure the effect of the new strategies.
+
+### Screening data correction
+
+The source report records 4,965 output tokens across 10 screening attempts for E36+E39, giving a mean of **496.5**. The [first aggregate export](https://huggingface.co/datasets/4stm4/harn355-eval-runs/blob/5f1dc6f5bd4899d4b5e3dc87fa3948a165ddb666/local-qwen35-9b/aggregates.jsonl) lists 496.6. This affects one screening value and leaves the confirmation table unchanged.

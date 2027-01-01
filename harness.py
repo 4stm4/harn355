@@ -5,16 +5,29 @@ import re
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 from tools import TOOL_SCHEMAS, dispatch_tool
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 SYSTEM_PROMPT = (
     "You are a minimal coding agent. Solve the task with the fewest tool calls. "
     "Use grep/read to locate code, edit to make minimal unique replacements (inspect returned diff), "
     "and bash to run targeted tests. Never guess paths. Stop and summarize once tests pass."
+)
+STRATEGIES = ("classic", "checked", "efficient")
+_CHECK_PROMPT = (
+    " After editing, run a targeted check with bash. Report what actually ran and any failures."
+)
+_BATCH_PROMPT = (
+    " Request independent reads and searches together in one reply. "
+    "Tools execute in order. Wait for results before choosing dependent edits."
+)
+_CHECK_REMINDER = (
+    "No successful shell command followed the latest edit, or the last command failed. "
+    "Run a focused check with bash, fix failures if possible, and report any remaining limitations."
 )
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
@@ -31,6 +44,92 @@ _TRACEBACK_MARKERS = ("Traceback", "FAILURES", "AssertionError", "FAILED")
 
 class ModelError(RuntimeError):
     """The model endpoint could not provide a usable response."""
+
+
+@dataclass
+class _RunState:
+    strategy: str
+    post_edit_shell: str = "no_edit"
+    pre_stop_rejections: int = 0
+    tool_calls: int = 0
+    batch_turns: int = 0
+    reused_reads: int = 0
+
+    @property
+    def prompt(self) -> str:
+        if self.strategy == "classic":
+            return SYSTEM_PROMPT
+        return SYSTEM_PROMPT + _CHECK_PROMPT + (_BATCH_PROMPT if self.strategy == "efficient" else "")
+
+    def observe(self, name: str, output: str) -> None:
+        # A shell exit status is evidence about the command only. Task scoring
+        # belongs to the external verifier, even when the command succeeded.
+        self.tool_calls += 1
+        if name == "edit" and output.startswith("[edited "):
+            self.post_edit_shell = "missing"
+        elif name == "bash" and self.post_edit_shell != "no_edit":
+            self.post_edit_shell = "ok" if output.startswith("[exit=0]\n") else "failed"
+
+    def request_check(self) -> bool:
+        if (
+            self.strategy == "classic"
+            or self.pre_stop_rejections
+            or self.post_edit_shell not in ("missing", "failed")
+        ):
+            return False
+        self.pre_stop_rejections += 1
+        return True
+
+    def run_tool(self, workdir: Path, call: dict, lookups: dict) -> tuple[dict, str, str | None]:
+        fn = call["function"]["name"]
+        if fn not in ("read", "grep"):
+            lookups.clear()
+        raw = call["function"].get("arguments", "{}")
+        if not isinstance(raw, str):
+            raw = json.dumps(raw)
+        call["function"]["arguments"] = raw
+        try:
+            args = json.loads(raw)
+        except json.JSONDecodeError:
+            args = None
+        if not isinstance(args, dict):
+            return {}, "[error] tool arguments must be a JSON object", None
+
+        key = None
+        if self.strategy == "efficient" and fn in ("read", "grep"):
+            key = (fn, json.dumps(args, sort_keys=True))
+            if key in lookups:
+                self.reused_reads += 1
+                first = lookups[key]
+                return args, f"[same result as {first} in this batch]", first
+
+        out = dispatch_tool(workdir, fn, args, pipefail=self.strategy != "classic")
+        if key and not out.startswith("[error]"):
+            lookups[key] = call["id"]
+        return args, out, None
+
+
+def _validate_batch(calls: list, prior: dict) -> None:
+    """Validate identities before executing any side effects in this reply."""
+    if not isinstance(calls, list):
+        raise ModelError("Expected an array of tool calls")
+    seen = set()
+    for call in calls:
+        if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            raise ModelError("Malformed tool call")
+        fn = call["function"].get("name")
+        if not isinstance(fn, str) or not fn:
+            raise ModelError("Missing tool name")
+        key = call.get("id")
+        if not isinstance(key, str) or not key or key in seen:
+            raise ModelError("Missing or duplicate tool call ID in reply")
+        seen.add(key)
+        # Some local providers restart their ID counter on each turn.
+        if key in prior:
+            call["id"] = f"call_{len(prior)}_{len(seen)}_{key}"
+    ids = {call["id"] for call in calls}
+    if len(ids) != len(calls) or not ids.isdisjoint(prior):
+        raise ModelError("Ambiguous tool call ID")
 
 
 def _post_chat(
@@ -232,7 +331,11 @@ def run_agent(
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     reasoning_effort: str | None = None,
+    strategy: str = "classic",
 ) -> dict:
+    if strategy not in STRATEGIES:
+        raise ValueError(f"Unknown strategy: {strategy!r}")
+    state = _RunState(strategy)
     t0 = time.monotonic()
     workdir = Path(workdir).resolve()
     if trace_path is not None:
@@ -240,7 +343,7 @@ def run_agent(
         if trace_path.exists():
             trace_path.unlink()
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": state.prompt},
         {"role": "user", "content": task_prompt},
     ]
     tokens_in = 0
@@ -292,46 +395,47 @@ def run_agent(
         messages.append(msg)
         tool_calls = msg.get("tool_calls") or []
         if not tool_calls:
-            final_text = msg.get("content") or ""
+            answer = msg.get("content") or ""
+            gated = state.request_check()
             _append_trace(
                 trace_path,
                 {
                     "turn": turn,
                     "tool": None,
                     "args_chars": 0,
-                    "response_chars": len(final_text),
+                    "response_chars": len(answer),
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "cached_tokens": cached_tokens,
                     "cached_tokens_present": cached_tokens is not None,
                     "anti_collapse": False,
                     "latency_s": round(time.monotonic() - turn_t0, 3),
-                    "finish": "stop",
+                    "finish": "gate" if gated else "stop",
+                    "post_edit_shell": state.post_edit_shell,
                     "raw_chars": raw_chars,
                     "compact_chars": compact_chars,
                     "compacted": compacted,
                 },
             )
+            if gated:
+                messages.append({"role": "user", "content": _CHECK_REMINDER})
+                continue
+            final_text = answer
             break
 
+        _validate_batch(tool_calls, tool_meta)
+        state.batch_turns += int(len(tool_calls) > 1)
+        # Only reuse successful lookups within this response, between writes.
+        lookups = {}
         for index, tc in enumerate(tool_calls):
             fn = tc["function"]["name"]
-            raw_args = tc["function"].get("arguments", "{}")
-            if not isinstance(raw_args, str):
-                raw_args = json.dumps(raw_args)
-                tc["function"]["arguments"] = raw_args
-            try:
-                args = json.loads(raw_args)
-            except json.JSONDecodeError:
-                args = None
-            if isinstance(args, dict):
-                out = dispatch_tool(workdir, fn, args)
-            else:
-                args = {}
-                out = "[error] tool arguments must be a JSON object"
+            args, out, reused_from = state.run_tool(workdir, tc, lookups)
+            raw_args = tc["function"]["arguments"]
+            state.observe(fn, out)
             path = args.get("path") or args.get("file_path") or ""
-            if fn == "edit" and path:
-                edited_files.add(_norm_repo_path(path))
+            if fn == "edit" and isinstance(path, str) and path:
+                if out.startswith("[edited "):
+                    edited_files.add(_norm_repo_path(path))
                 if "old_string not found" in out:
                     hint = _edit_miss_hint(workdir, path, args.get("old_string", ""))
                     if hint:
@@ -344,7 +448,9 @@ def run_agent(
             anti_collapse = False
 
             # Анти-коллапс по повторяющейся ошибке
-            if out.startswith("[error]") or "[exit=1]" in out or "[exit=2]" in out:
+            if out.startswith(("[error]", "[timeout")) or (
+                fn == "bash" and out.startswith("[exit=") and not out.startswith("[exit=0]")
+            ):
                 sig = hashlib.sha1(out[-400:].encode("utf-8", errors="replace")).hexdigest()[:12]
                 if sig == last_err_sig:
                     repeat_err_count += 1
@@ -367,13 +473,17 @@ def run_agent(
                 "turn": turn,
                 "tool": fn,
                 "raw_len": len(out),
-                "path": path,
+                "path": "" if reused_from else path,
             }
             _append_trace(
                 trace_path,
                 {
                     "turn": turn,
                     "tool": fn,
+                    "tool_call_id": tc["id"],
+                    "batch_size": len(tool_calls),
+                    "reused_from": reused_from,
+                    "post_edit_shell": state.post_edit_shell,
                     "args_chars": len(raw_args),
                     "response_chars": len(out),
                     "raw_len": len(out),
@@ -398,6 +508,13 @@ def run_agent(
     cost_usd = (tokens_in / 1e6) * price_in_per_m + (tokens_out / 1e6) * price_out_per_m
     return {
         "turns": turns,
+        "strategy": strategy,
+        "model_calls": turns,
+        "tool_calls": state.tool_calls,
+        "batch_turns": state.batch_turns,
+        "reused_reads": state.reused_reads,
+        "pre_stop_rejections": state.pre_stop_rejections,
+        "post_edit_shell": state.post_edit_shell,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "cached_tokens": cached_tokens_total,

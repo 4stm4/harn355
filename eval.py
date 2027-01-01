@@ -24,6 +24,7 @@ COPY_IGNORE = shutil.ignore_patterns(
 )
 
 BASELINE_TOKENS_IN = {"pj_01": 9792, "pj_02": 20248}
+RUN_COUNTERS = ("model_calls", "tool_calls", "batch_turns", "reused_reads", "pre_stop_rejections")
 
 
 def _attach_venv(repo: Path, workdir: Path) -> None:
@@ -91,10 +92,10 @@ def _fail_reason(
 ) -> str | None:
     if passed:
         return None
-    if tool_error and patch_diff_chars == 0:
-        return "tool_error"
     if hit_max_turns:
         return "max_turns"
+    if tool_error and patch_diff_chars == 0:
+        return "tool_error"
     return "wrong_patch"
 
 
@@ -148,11 +149,20 @@ def main() -> None:
         ap.error("--repo must be an existing directory")
     task_bytes = Path(args.tasks).read_bytes()
     tasks = [json.loads(line) for line in task_bytes.decode("utf-8").splitlines() if line.strip()]
+    for task in tasks:
+        task_id = task.get("id")
+        if (not isinstance(task_id, str) or not task_id or task_id in (".", "..")
+                or "/" in task_id or "\\" in task_id or "\x00" in task_id):
+            ap.error("task IDs must be nonempty file names without path separators")
+    if not tasks:
+        ap.error("provide at least one task")
     if len({t["id"] for t in tasks}) != len(tasks):
         ap.error("task IDs must be unique")
     out_dir = Path(args.out)
     traces_dir = out_dir / "traces"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if traces_dir.is_symlink():
+        ap.error("traces directory must not be a symlink")
     traces_dir.mkdir(parents=True, exist_ok=True)
     runs_path = out_dir / "runs.jsonl"
     config = {
@@ -208,11 +218,13 @@ def main() -> None:
                     _apply_patches(wd, t.get("patches") or [])
                     before = _snapshot_py(wd)
                     trace_path = traces_dir / f"{t['id']}_att{att}.jsonl"
+                    if trace_path.is_symlink():
+                        ap.error("trace path must not be a symlink")
                     try:
                         res = run_agent(wd, t["prompt"], trace_path=trace_path, **options)
                         after = _snapshot_py(wd)
                         chk = subprocess.run(
-                            ["bash", "-c", t["verify_cmd"]],
+                            ["bash", "-o", "pipefail", "-c", t["verify_cmd"]],
                             cwd=str(wd),
                             stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,
@@ -231,6 +243,9 @@ def main() -> None:
                             "attempt": att,
                             "passed": passed,
                             "turns": res["turns"],
+                            **{key: res[key] for key in RUN_COUNTERS},
+                            "post_edit_shell": res["post_edit_shell"],
+                            "hit_max_turns": res["hit_max_turns"],
                             "tokens_in": res["tokens_in"],
                             "tokens_out": res["tokens_out"],
                             "latency_s": res["latency_s"],
@@ -247,9 +262,10 @@ def main() -> None:
                                 patch_diff_chars=patch_diff_chars,
                             ),
                         }
-                    except ModelError as exc:
+                    except (ModelError, subprocess.TimeoutExpired) as exc:
                         # Leave the interrupted attempt unscored so a rerun can resume it.
-                        ap.exit(1, f"{t['id']} att={att}: {exc}. Evaluation paused.\n")
+                        reason = str(exc) if isinstance(exc, ModelError) else "verifier timeout"
+                        ap.exit(1, f"{t['id']} att={att}: {reason}. Evaluation paused.\n")
                     except Exception as exc:
                         after = _snapshot_py(wd)
                         patch_diff_chars = _patch_diff_chars(before, after)
@@ -258,6 +274,9 @@ def main() -> None:
                             "attempt": att,
                             "passed": False,
                             "turns": 0,
+                            **dict.fromkeys(RUN_COUNTERS, 0),
+                            "post_edit_shell": None,
+                            "hit_max_turns": False,
                             "tokens_in": 0,
                             "tokens_out": 0,
                             "latency_s": 0.0,
@@ -320,6 +339,8 @@ def main() -> None:
     summary = {
         **config,
         "total_trials": total,
+        **{key: sum(r[key] for r in results) for key in RUN_COUNTERS},
+        "avg_model_calls": round(sum(r["model_calls"] for r in results) / total, 2) if total else 0.0,
         "pass_rate": round(100.0 * passed_n / total, 2) if total else 0.0,
         "pass_rate_by_attempt": by_attempt,
         "avg_turns": round(sum(r["turns"] for r in results) / total, 2) if total else 0.0,

@@ -141,6 +141,93 @@ class LocalQwenTests(unittest.TestCase):
         self.assertEqual(len(self.server.posts), 1)
         self.assertEqual(self.runs.read_bytes(), original)
 
+    def test_strategy_accounting_and_resume(self):
+        fix = tool("fix", "edit", path="answer.py", old_string="= 0", new_string="= 42")
+        self.server.replies = [
+            {"tool_calls": [fix]}, {"content": "Done."},
+            {"tool_calls": [tool("shell", "bash", command="cat answer.py")]},
+            {"content": "Read the result."},
+        ]
+        result = self.evaluate("--strategy", "efficient")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(self.runs.read_text())
+        summary = json.loads(self.runs.with_name("summary.json").read_text())
+        config = json.loads(self.runs.with_name("run_config.json").read_text())
+        self.assertEqual(config["strategy"], "efficient")
+        self.assertEqual(summary["pre_stop_rejections"], 1)
+        self.assertEqual(row["model_calls"], 4)
+        self.assertEqual(row["post_edit_shell"], "ok")
+        self.assertEqual((row["tool_calls"], summary["avg_model_calls"]), (2, 4))
+        self.assertTrue(row["passed"])
+        self.assertNotEqual(self.evaluate("--strategy", "classic").returncode, 0)
+        self.assertEqual(len(self.server.posts), 4)
+
+    def test_failed_pipeline_and_gate_at_budget(self):
+        tasks = self.root / "tasks.jsonl"
+        task = json.loads(tasks.read_text())
+        task["verify_cmd"] = "false | tail -1"
+        tasks.write_text(json.dumps(task))
+        self.server.replies = [
+            {"tool_calls": [tool("a", "edit", path="answer.py", old_string="0", new_string="42")]},
+            {"content": "Done."},
+        ]
+        result = self.evaluate("--strategy", "efficient", "--max-turns", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(self.runs.read_text())
+        self.assertFalse(row["passed"])
+        self.assertTrue(row["hit_max_turns"])
+        self.assertEqual(row["fail_reason"], "max_turns")
+
+    def test_reject_unsafe_trace_name_before_any_call(self):
+        tasks = self.root / "tasks.jsonl"
+        task = json.loads(tasks.read_text())
+        task["id"] = "../outside"
+        tasks.write_text(json.dumps(task))
+        result = self.evaluate()
+        self.assertIn("task IDs", result.stderr)
+        self.assertFalse(self.server.posts)
+
+    def test_paired_suite_resume_and_negative_control(self):
+        from compare_local import REPO, TASKS
+        from test_fixtures import CONTROLS
+
+        command = [
+            sys.executable, str(Path(__file__).with_name("compare_local.py").resolve()),
+            "--out", str(self.root / "matrix"), "--attempts", "1",
+            "--base-url", f"http://127.0.0.1:{self.server.server_port}/v1",
+        ]
+
+        def compare():
+            return subprocess.run(command, cwd=self.root, text=True, capture_output=True,
+                                  timeout=30, env={**os.environ, "no_proxy": "127.0.0.1"})
+
+        # A quota response at the first trial must halt the whole comparison.
+        self.assertNotEqual(compare().returncode, 0)
+        self.assertEqual(len(self.server.posts), 1)
+        for strategy in ("classic", "checked", "efficient"):
+            for line in TASKS.read_text().splitlines():
+                name = json.loads(line)["id"]
+                if strategy == "classic" and name == "schedule":
+                    self.server.replies.append({"content": "Skipped."})
+                    continue
+                path = f"{name}.py"
+                fix = tool("edit", "edit", path=path, old_string=(REPO / path).read_text(),
+                           new_string=CONTROLS[name])
+                self.server.replies.extend([
+                    {"tool_calls": [fix, tool("check", "bash", command=f"test -s {path}")]},
+                    {"content": "Done."},
+                ])
+        result = compare()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["classic"]["passed"], 2)
+        self.assertEqual(report["checked"]["solved_every_time"], 3)
+        self.assertEqual(report["efficient"]["gains_vs_classic"], 1)
+        self.assertEqual(report["efficient"]["mean_model_calls"], 2)
+        self.assertEqual(len(self.server.posts), 18)
+        self.assertEqual(compare().stdout, result.stdout)
+        self.assertEqual(len(self.server.posts), 18)
+
     def test_quota_stops_before_retry_or_next_attempt(self):
         result = self.evaluate(attempts=2)
         self.assertNotEqual(result.returncode, 0)
