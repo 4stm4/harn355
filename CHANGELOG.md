@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.0 — 2027-01-01
+
+- Configure the total context window and maximum reply with `--context-window` and `--max-tokens` or the corresponding `HLB_CONTEXT_WINDOW` and `HLB_MAX_OUTPUT_TOKENS` variables. Fit each reply to the estimated space and reject truncated completions.
+- Send a bearer token with `--api-key-env NAME`, `HARN355_API_KEY` or `--api-key`. Keep credentials out of saved settings, redirect headers and tool and verifier environments.
+- Select `checked` or `efficient` with `--strategy` independently of the model profile. Keep `classic` as the default until a live comparison establishes the trade-offs.
+- Ask for a missing or failed post-edit shell check at most once per attempt. Record each rejected stop in the trace and count it against the model budget.
+- Batch independent lookups in `efficient` when the model emits several calls. Reuse matching successful lookups only within an uninterrupted sequence of reads and searches.
+- Count model responses, requested tools, batches and reused results separately. Preserve the existing per-turn token accounting.
+- Enable Bash `pipefail` in the external verifier for every strategy. A verifier timeout pauses the run. Empty commands and identical replacements return a tool error. Use a new output directory after upgrading.
+- Run `compare_local.py` for a paired local smoke comparison on three public repair tasks.
+
+The implementation draws on the E36 and E37 experiment descriptions. The original source snapshots and the historical performance results belong to a separate experiment.
+
 ## v0.2.0 — 2027-01-01
 
 - Run one task in place with `cli.py`. Both entry points support `--version` and `--profile qwen-local` for Qwen3.5-9B through Ollama.

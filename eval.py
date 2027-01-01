@@ -9,8 +9,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from cli import add_agent_args, agent_options, positive_int
-from harness import ModelError, __version__, run_agent
+from cli import add_agent_args, agent_options, positive_int, resolve_api_key
+from harness import ModelError, __version__, model_request, run_agent
+from tools import task_environment
 
 COPY_IGNORE = shutil.ignore_patterns(
     ".git",
@@ -24,6 +25,7 @@ COPY_IGNORE = shutil.ignore_patterns(
 )
 
 BASELINE_TOKENS_IN = {"pj_01": 9792, "pj_02": 20248}
+RUN_COUNTERS = ("model_calls", "tool_calls", "batch_turns", "reused_reads", "pre_stop_rejections")
 
 
 def _attach_venv(repo: Path, workdir: Path) -> None:
@@ -91,10 +93,10 @@ def _fail_reason(
 ) -> str | None:
     if passed:
         return None
-    if tool_error and patch_diff_chars == 0:
-        return "tool_error"
     if hit_max_turns:
         return "max_turns"
+    if tool_error and patch_diff_chars == 0:
+        return "tool_error"
     return "wrong_patch"
 
 
@@ -111,7 +113,7 @@ def _trace_tool_error(trace_path: Path) -> bool:
     return False
 
 
-def _host_state(base_url: str, requested_model: str) -> dict:
+def _host_state(base_url: str, requested_model: str, api_key: str) -> dict:
     state = {
         "ts": __import__("datetime").datetime.now().astimezone().isoformat(timespec="seconds"),
         "loadavg": list(os.getloadavg()),
@@ -122,14 +124,15 @@ def _host_state(base_url: str, requested_model: str) -> dict:
     try:
         import urllib.request
 
-        with urllib.request.urlopen(f"{base_url.rstrip('/')}/models", timeout=8) as resp:
+        req = model_request(f"{base_url.rstrip('/')}/models", api_key)
+        with urllib.request.urlopen(req, timeout=8) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         models = payload.get("data") or []
         state["server_ok"] = True
         if any(m.get("id") == requested_model for m in models):
             state["model"] = requested_model
     except Exception as exc:
-        state["server_error"] = f"{type(exc).__name__}: {exc}"
+        state["server_error"] = type(exc).__name__
     return state
 
 
@@ -141,6 +144,7 @@ def main() -> None:
     ap.add_argument("--out", default="./eval_out")
     ap.add_argument("--attempts", type=positive_int, default=3)
     args = ap.parse_args()
+    api_key = resolve_api_key(ap, args)
     options = agent_options(args)
 
     repo = Path(args.repo).resolve()
@@ -148,11 +152,20 @@ def main() -> None:
         ap.error("--repo must be an existing directory")
     task_bytes = Path(args.tasks).read_bytes()
     tasks = [json.loads(line) for line in task_bytes.decode("utf-8").splitlines() if line.strip()]
+    for task in tasks:
+        task_id = task.get("id")
+        if (not isinstance(task_id, str) or not task_id or task_id in (".", "..")
+                or "/" in task_id or "\\" in task_id or "\x00" in task_id):
+            ap.error("task IDs must be nonempty file names without path separators")
+    if not tasks:
+        ap.error("provide at least one task")
     if len({t["id"] for t in tasks}) != len(tasks):
         ap.error("task IDs must be unique")
     out_dir = Path(args.out)
     traces_dir = out_dir / "traces"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if traces_dir.is_symlink():
+        ap.error("traces directory must not be a symlink")
     traces_dir.mkdir(parents=True, exist_ok=True)
     runs_path = out_dir / "runs.jsonl"
     config = {
@@ -173,7 +186,7 @@ def main() -> None:
         config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
     start_path = out_dir / "host_state_start.json"
-    host_state_now = _host_state(options["base_url"], options["model"])
+    host_state_now = _host_state(options["base_url"], options["model"], api_key)
     host_state_resume = None
     if start_path.is_file():
         host_state_start = json.loads(start_path.read_text(encoding="utf-8"))
@@ -208,20 +221,19 @@ def main() -> None:
                     _apply_patches(wd, t.get("patches") or [])
                     before = _snapshot_py(wd)
                     trace_path = traces_dir / f"{t['id']}_att{att}.jsonl"
+                    if trace_path.is_symlink():
+                        ap.error("trace path must not be a symlink")
                     try:
-                        res = run_agent(wd, t["prompt"], trace_path=trace_path, **options)
+                        res = run_agent(wd, t["prompt"], trace_path=trace_path, api_key=api_key, **options)
                         after = _snapshot_py(wd)
                         chk = subprocess.run(
-                            ["bash", "-c", t["verify_cmd"]],
+                            ["bash", "-o", "pipefail", "-c", t["verify_cmd"]],
                             cwd=str(wd),
                             stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,
                             text=True,
                             timeout=120,
-                            env={
-                                **os.environ,
-                                "PATH": f"{wd / '.venv' / 'bin'}:{os.environ.get('PATH', '')}",
-                            },
+                            env=task_environment(wd, api_key),
                         )
                         passed = chk.returncode == 0
                         patch_diff_chars = _patch_diff_chars(before, after)
@@ -231,6 +243,9 @@ def main() -> None:
                             "attempt": att,
                             "passed": passed,
                             "turns": res["turns"],
+                            **{key: res[key] for key in RUN_COUNTERS},
+                            "post_edit_shell": res["post_edit_shell"],
+                            "hit_max_turns": res["hit_max_turns"],
                             "tokens_in": res["tokens_in"],
                             "tokens_out": res["tokens_out"],
                             "latency_s": res["latency_s"],
@@ -247,9 +262,10 @@ def main() -> None:
                                 patch_diff_chars=patch_diff_chars,
                             ),
                         }
-                    except ModelError as exc:
+                    except (ModelError, subprocess.TimeoutExpired) as exc:
                         # Leave the interrupted attempt unscored so a rerun can resume it.
-                        ap.exit(1, f"{t['id']} att={att}: {exc}. Evaluation paused.\n")
+                        reason = str(exc) if isinstance(exc, ModelError) else "verifier timeout"
+                        ap.exit(1, f"{t['id']} att={att}: {reason}. Evaluation paused.\n")
                     except Exception as exc:
                         after = _snapshot_py(wd)
                         patch_diff_chars = _patch_diff_chars(before, after)
@@ -258,6 +274,9 @@ def main() -> None:
                             "attempt": att,
                             "passed": False,
                             "turns": 0,
+                            **dict.fromkeys(RUN_COUNTERS, 0),
+                            "post_edit_shell": None,
+                            "hit_max_turns": False,
                             "tokens_in": 0,
                             "tokens_out": 0,
                             "latency_s": 0.0,
@@ -320,6 +339,8 @@ def main() -> None:
     summary = {
         **config,
         "total_trials": total,
+        **{key: sum(r[key] for r in results) for key in RUN_COUNTERS},
+        "avg_model_calls": round(sum(r["model_calls"] for r in results) / total, 2) if total else 0.0,
         "pass_rate": round(100.0 * passed_n / total, 2) if total else 0.0,
         "pass_rate_by_attempt": by_attempt,
         "avg_turns": round(sum(r["turns"] for r in results) / total, 2) if total else 0.0,
@@ -341,7 +362,7 @@ def main() -> None:
         "fail_tool_error_share": round(100.0 * fail_tool / len(fails), 2) if fails else 0.0,
         "host_state_start": host_state_start,
         "host_state_resume": host_state_resume,
-        "host_state_end": _host_state(options["base_url"], options["model"]),
+        "host_state_end": _host_state(options["base_url"], options["model"], api_key),
         "tokens_in_before_compress": BASELINE_TOKENS_IN,
         "tokens_in_after_compress": after_tokens,
         "by_task": by_task,

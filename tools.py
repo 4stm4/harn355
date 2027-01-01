@@ -41,8 +41,11 @@ def _resolve(workdir: Path, rel_path: str) -> Path:
     return p
 
 
-def _bash_env(workdir: Path) -> dict:
-    env = os.environ.copy()
+def task_environment(workdir: Path, api_key: str | None = None) -> dict:
+    """Keep model credentials out of both tool and verifier subprocesses."""
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("HARN355_API_KEY", "OPENAI_API_KEY")
+           and (api_key == "local" or value != api_key)}
     venv_bin = workdir / ".venv" / "bin"
     if venv_bin.is_dir():
         env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
@@ -66,25 +69,33 @@ def _pipe_exit_warning(command: str) -> str:
     )
 
 
-def tool_bash(workdir: Path, command: str, timeout: int = 120) -> str:
+def tool_bash(
+    workdir: Path, command: str, timeout: float = 120, *, pipefail: bool = False,
+    env: dict | None = None,
+) -> str:
+    if not isinstance(command, str) or not command.strip():
+        return "[error] bash requires a non-empty command"
     workdir = workdir.resolve()
-    warn = _pipe_exit_warning(command)
+    warn = "" if pipefail else _pipe_exit_warning(command)
+    shell = ["bash", "-o", "pipefail"] if pipefail else ["bash"]
     try:
         proc = subprocess.Popen(
-            ["bash", "-c", command],
+            [*shell, "-c", command],
             cwd=str(workdir),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
             start_new_session=True,
-            env=_bash_env(workdir),
+            env=task_environment(workdir) if env is None else env,
         )
         out, _ = proc.communicate(timeout=timeout)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            # start_new_session makes the PID the process group ID. Children
+            # may still hold stdout open after the shell itself has exited.
+            os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         out, _ = proc.communicate()
@@ -148,6 +159,8 @@ def tool_edit(workdir: Path, path: str, old_string: str, new_string: str) -> str
         return f"[error] old_string not found in {path}"
     if count > 1:
         return f"[error] old_string matched {count} times in {path}; make it unique"
+    if old_string == new_string:
+        return f"[error] no change in {path}: old_string and new_string are identical"
     updated = text.replace(old_string, new_string, 1)
     p.write_text(updated, encoding="utf-8")
     diff = "".join(
@@ -256,17 +269,20 @@ TOOL_SCHEMAS = [
 ]
 
 
-def dispatch_tool(workdir: Path, name: str, args: dict) -> str:
+def dispatch_tool(
+    workdir: Path, name: str, args: dict, *, pipefail: bool = False, env: dict | None = None
+) -> str:
     workdir = Path(workdir).resolve()
     try:
-        return _dispatch_tool(workdir, name, args)
+        return _dispatch_tool(workdir, name, args, pipefail=pipefail, env=env)
     except Exception as exc:
         return f"[error] {type(exc).__name__}: {exc}"
 
 
-def _dispatch_tool(workdir: Path, name: str, args: dict) -> str:
+def _dispatch_tool(workdir: Path, name: str, args: dict, *, pipefail: bool, env: dict | None) -> str:
     if name == "bash":
-        return tool_bash(workdir, args.get("command") or args.get("cmd", ""))
+        command = args.get("command") or args.get("cmd", "")
+        return tool_bash(workdir, command, pipefail=pipefail, env=env)
     if name == "read":
         return tool_read(
             workdir,
