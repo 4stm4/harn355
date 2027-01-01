@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.3.0 — candidate
+## v0.3.0 — 2027-01-01
 
 - Configure the total context window and maximum reply with `--context-window` and `--max-tokens` or the corresponding `HLB_CONTEXT_WINDOW` and `HLB_MAX_OUTPUT_TOKENS` variables. Fit each reply to the estimated space and reject truncated completions.
 - Send a bearer token with `--api-key-env NAME`, `HARN355_API_KEY` or `--api-key`. Keep credentials out of saved settings, redirect headers and tool and verifier environments.
