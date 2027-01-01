@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (0.4.0.dev0)
+
+- In `efficient`, discard a truncated reply and request one smaller action within the existing budget. Trace token usage without executing or retaining partial calls.
+- Detect repeated actions with unchanged results across turns. Keep recent shell errors and file locations when compacting. Never require a speculative edit.
+- Add `--time-budget` for individual tasks and evaluations. Timed runs default to 48 turns, with explicit turn caps preserved. Count time, output and turn limits separately.
+- Search source trees across languages including Go and Cython. Include those files and text outputs in local patch measurements.
+- Collapse terminal progress updates and show hints for possible SIGSEGV and SIGPIPE while preserving exit status.
+- Use a fresh evaluation directory for this development build.
+
 ## v0.3.0 — 2027-01-01
 
 - Configure the total context window and maximum reply with `--context-window` and `--max-tokens` or the corresponding `HLB_CONTEXT_WINDOW` and `HLB_MAX_OUTPUT_TOKENS` variables. Fit each reply to the estimated space and reject truncated completions.

@@ -2,7 +2,7 @@
 
 A small Python coding agent for OpenAI-compatible chat endpoints with native tool calls. Run a task in a working directory, or compare repeated attempts on fresh copies of a checkout.
 
-**v0.3.0** adds [authenticated endpoints and context limits](#headless-run-with-a-custom-endpoint), two optional execution strategies and a small [local comparison](#compare-strategies-with-qwen). See the [changelog](CHANGELOG.md).
+**0.4.0.dev0** is a development build. It adds a time budget, recovery from truncated responses in `efficient`, and source search across languages. See the [changelog](CHANGELOG.md).
 
 ## Quick start
 
@@ -46,7 +46,21 @@ Both `cli.py` and `eval.py` accept the same model options.
 
 Override individual settings with `--base-url`, `--model`, `--max-tokens`, and `--reasoning-effort`. For an Ollama instance on its usual port, pass `--base-url http://127.0.0.1:11434/v1`. Use `--context-window` to match the context length configured on the server.
 
-The agent has four tools, `bash`, `read`, `edit`, and `grep`. It defaults to 12 model turns. Use `--max-turns` to change the budget. Both profiles compact older tool results after two turns, keeping edit diffs and the latest reads of edited files or files in the last traceback. Use `--no-compact` for append-only history and `--trace PATH` on the single-task CLI to save a new JSONL trace.
+The agent has four tools, `bash`, `read`, `edit`, and `grep`. Directory searches cover Python, Go, Cython and other [source extensions](tools.py). They skip hidden and generated directories, symbolic links, binary files and non-Python sources over 2 MiB. Specify a file directly to search a different extension. Bash collapses carriage-return progress updates before clipping long output. Exit codes remain visible, including 139 and 141.
+
+Both profiles compact older tool results after two turns, keeping edit diffs and the latest reads of edited files or files in the last traceback. Use `--no-compact` for append-only history and `--trace PATH` on the single-task CLI to save a new JSONL trace.
+
+### Time and turn budgets
+
+Without a time budget the default is 12 turns. With `--time-budget SECONDS` the default is 48. An explicit `--max-turns` always sets the hard turn cap. For a 300-second runner, leave a little room for process startup and cleanup.
+
+```bash
+python3 cli.py --profile qwen-local --strategy efficient --context-window 32768 \
+  --time-budget 295 --max-turns 48 --workdir "$TASK_DIR" --prompt "$TASK" \
+  --trace "$TRACE_PATH"
+```
+
+The budget starts in `run_agent` and excludes the external verifier. The loop checks time between calls, limits HTTP socket waits and Bash timeouts to the remaining time, and discards late replies before executing any tool. The CLI exits with code 124 when time runs out. Keep the outer runner timeout for a strict wall-clock limit. A local operation or an HTTP response arriving in chunks can outlast a cooperative deadline.
 
 ### Headless run with a custom endpoint
 
@@ -63,7 +77,7 @@ Use an API root including `/v1` and a model that supports Chat Completions with 
 - **Authorization.** By default harn355 reads `HARN355_API_KEY`, falling back to the local placeholder `local` when unset. Use `--api-key-env NAME` to require a specific variable. Other provider keys such as `OPENAI_API_KEY` require explicit selection. The alternative `--api-key TOKEN` exposes the value in process listings and potentially shell history. Prefer the environment option. Only the HTTP Authorization header carries the token. It is excluded from the saved configuration and can rotate between attempts. Keep the process isolated even with credential filtering in tool and verifier environments.
 - **Limits.** Explicit flags override `HLB_CONTEXT_WINDOW` and `HLB_MAX_OUTPUT_TOKENS`. With no window, the profile or configured output cap applies directly. With a window, each request uses the smaller of the reply cap and the estimated remaining space. Equal window and reply limits are valid. The window controls local budgeting and leaves the server configuration unchanged.
 - **Estimation.** For an unchanged prefix, harn355 uses the previous response's `usage.prompt_tokens` when available. It budgets one token per new UTF-8 byte plus framing overhead. A changed prefix or missing usage triggers a full estimate including tool schemas. This can leave unused room. The endpoint's tokenizer and chat template determine actual usage. Traces record `context_window`, `estimated_prompt_tokens` and `request_max_tokens` when enabled.
-- **Overflow.** Near the limit the agent may fold older tool results one turn earlier, keeping the newest batch, edit diffs and protected reads. `--no-compact` keeps all messages. An exhausted estimate stops before the next chat request. A reply with `finish_reason=length` stops before executing partial tool calls. Both conditions pause local evaluation and leave the attempt unscored.
+- **Overflow.** Near the limit the agent may fold older tool results one turn earlier, keeping the newest batch, edit diffs and protected reads. An exhausted context estimate pauses evaluation. A reply with `finish_reason=length` is discarded in full and logged without its contents. In `efficient` the agent can ask for a smaller complete action once per attempt within the original limits. A second truncation or a truncation on the last turn ends the attempt for verification. In `classic` and `checked` truncation still pauses evaluation.
 
 ### Execution strategies
 
@@ -73,9 +87,11 @@ Select the model with `--profile` and the agent behavior with `--strategy`. Both
 | --- | --- |
 | `classic` (default) | Keeps the v0.2 prompt and accepts the first final answer. |
 | `checked` | Enables Bash `pipefail` and can ask once per attempt for a check after an edit. |
-| `efficient` | Adds a prompt to batch independent lookups and reuses duplicate reads and searches within a reply. |
+| `efficient` | Batches independent lookups, reuses duplicate reads within a reply, and prompts for a different approach after repeated results. |
 
 Tools run in order. Each tool call receives a response with its own ID. Only identical successful `read` and `grep` requests can share a result. An edit, a shell command or a new turn clears that reuse window. The model decides whether to batch calls.
+
+Across turns, `efficient` runs the tools again and compares their arguments and results with the last six turns. A turn consisting entirely of repeats prompts a change of approach. Successful edits reset this history. Compaction keeps short read locations, grep hits and excerpts from up to two failed shell commands. A successful rerun of the same command retires its failure. A timed attempt gets one reminder when time or turns run low. The agent can still complete read-only tasks without editing files.
 
 A successful `edit` resets `post_edit_shell` to `missing`. The latest subsequent Bash result sets it to `ok` or `failed`. A zero exit code only shows that the command succeeded. It cannot establish that tests ran. Changes made through Bash alone are outside this check. Read-only tasks need no edit.
 
@@ -107,7 +123,8 @@ Each attempt starts from a fresh copy of the checkout. If present, the checkout'
 
 - `run_config.json` records the version, profile, strategy, request settings, checkout path, attempt count and task file SHA-256.
 - `runs.jsonl` contains one row per scored attempt. `summary.json` aggregates completed runs. Each trace lives in `traces/`. For multi-tool replies, only the first tool event carries the turn's token counts.
-- `model_calls` counts usable model responses, including rejected stops. `tool_calls` counts requested actions, `batch_turns` counts multi-tool replies, and `reused_reads` counts avoided read or grep executions. `pre_stop_rejections` counts gate events.
+- `model_calls` counts received responses, including truncated replies and rejected stops. `tool_calls` counts processed actions, `batch_turns` counts multi-tool replies, and `reused_reads` counts avoided read or grep executions. `pre_stop_rejections` counts gate events. `truncated_responses` and `stalled_turns` record the new diagnostics.
+- The verifier decides success even when a limit stops the agent. Failures distinguish `timeout`, `output_limit`, `max_turns`, `tool_error` and `wrong_patch`. The diagnostic `patch_diff_chars` covers supported source files and text outputs (`.txt`) under the same directory and size limits as search.
 - A chat HTTP 429 or verifier timeout pauses evaluation and leaves the interrupted attempt unscored. Rerun the same command to skip completed attempts and restart the interrupted one.
 - Choose a fresh `--out` for a different configuration, legacy output, changed checkout contents or replaced model weights. The resume check compares the recorded configuration. It cannot detect changes to files at the same checkout path or model weights under the same tag.
 

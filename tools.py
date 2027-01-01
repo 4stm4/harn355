@@ -12,19 +12,26 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Static clip budgets: keep tool traces small without changing prompt/schema text.
 CLIP_BASH = 3800
+BASH_TIMEOUT = 120
 CLIP_READ = 3800
 CLIP_GREP = 3800
 CLIP_DIFF = 4000
 READ_DEFAULT_END = 120
 GREP_MAX_HITS = 20
 GREP_LINE_CHARS = 120
+GREP_SKIP_DIRS = {"__pycache__", "node_modules", "venv", "build", "dist", "target"}
+SOURCE_SUFFIXES = frozenset(
+    ".py .pyi .pyx .pxd .go .rs .c .cc .cpp .h .hpp .cs .js .jsx .mjs .ts .tsx "
+    ".java .kt .rb .php .sh .bash .swift .scala .lua .sql .zig .ex .exs .vue".split()
+)
 
 
-def _clip_output(text: str, max_chars: int = CLIP_BASH, tag: str = "bash") -> str:
+def _clip_output(text: str, max_chars: int = CLIP_BASH, tag: str = "bash", *,
+                 original: str | None = None) -> str:
     if len(text) <= max_chars:
         return text
     log_path = LOG_DIR / f"{tag}_{uuid.uuid4().hex[:8]}.log"
-    log_path.write_text(text, encoding="utf-8", errors="replace")
+    log_path.write_text(original if original is not None else text, encoding="utf-8", errors="replace")
     head = int(max_chars * 0.33)
     tail = max_chars - head
     return (
@@ -69,12 +76,34 @@ def _pipe_exit_warning(command: str) -> str:
     )
 
 
+_DIAGNOSTIC = re.compile(r"\b(?:\w*error|warning|fatal|failed|\w*exception|traceback)\b", re.I)
+
+
+def _shell_output(data: bytes, tag: str) -> str:
+    # Text-mode pipes translate standalone CR to LF, inflating progress bars.
+    raw = data.decode("utf-8", errors="replace")
+    text = raw.replace("\r\n", "\n")
+    if "\r" in text:
+        lines = []
+        for line in text.split("\n"):
+            if "\r" not in line:
+                lines.append(line)
+                continue
+            frames = line.rstrip("\r").split("\r")
+            lines.extend(frame for frame in frames[:-1] if _DIAGNOSTIC.search(frame))
+            lines.append(frames[-1])
+        text = "\n".join(lines)
+    return _clip_output(text, max_chars=CLIP_BASH, tag=tag, original=raw)
+
+
 def tool_bash(
-    workdir: Path, command: str, timeout: float = 120, *, pipefail: bool = False,
+    workdir: Path, command: str, timeout: float = BASH_TIMEOUT, *, pipefail: bool = False,
     env: dict | None = None,
 ) -> str:
     if not isinstance(command, str) or not command.strip():
         return "[error] bash requires a non-empty command"
+    if timeout <= 0:
+        return "[timeout after 0s]\n"
     workdir = workdir.resolve()
     warn = "" if pipefail else _pipe_exit_warning(command)
     shell = ["bash", "-o", "pipefail"] if pipefail else ["bash"]
@@ -84,8 +113,6 @@ def tool_bash(
             cwd=str(workdir),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
             start_new_session=True,
             env=task_environment(workdir) if env is None else env,
         )
@@ -99,12 +126,12 @@ def tool_bash(
         except ProcessLookupError:
             pass
         out, _ = proc.communicate()
-        return (
-            f"[timeout after {timeout}s]\n"
-            f"{_clip_output(out or '', max_chars=CLIP_BASH, tag='timeout')}"
-            f"{warn}"
-        )
-    return f"[exit={rc}]\n{_clip_output(out or '', max_chars=CLIP_BASH, tag='bash')}{warn}"
+        return f"[timeout after {timeout}s]\n{_shell_output(out, 'timeout')}{warn}"
+    if rc in (139, -signal.SIGSEGV):
+        warn += "\n[hint] Possible SIGSEGV. Check runtime and shared libraries before retrying."
+    elif rc in (141, -signal.SIGPIPE):
+        warn += "\n[hint] Possible SIGPIPE. A downstream reader such as head may have closed early."
+    return f"[exit={rc}]\n{_shell_output(out, 'bash')}{warn}"
 
 
 def _read_prefix(numbered: list[str], max_chars: int) -> list[str]:
@@ -175,6 +202,25 @@ def tool_edit(workdir: Path, path: str, old_string: str, new_string: str) -> str
     return f"[edited {path}]\n{_clip_output(diff, max_chars=CLIP_DIFF, tag='diff')}"
 
 
+def source_files(target: Path, *, suffixes: frozenset = SOURCE_SUFFIXES):
+    """Walk source trees without following links into other checkouts."""
+    for root, dirs, files in os.walk(target, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in GREP_SKIP_DIRS)
+        for name in sorted(files):
+            if name.startswith(".") or Path(name).suffix.lower() not in suffixes:
+                continue
+            file = Path(root) / name
+            if file.is_symlink() or not file.is_file():
+                continue
+            # Bound generated files for the newly supported languages.
+            try:
+                if file.suffix != ".py" and file.stat().st_size > 2 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
+            yield file
+
+
 def tool_grep(workdir: Path, pattern: str, path: str = ".") -> str:
     workdir = workdir.resolve()
     target = _resolve(workdir, path)
@@ -184,12 +230,20 @@ def tool_grep(workdir: Path, pattern: str, path: str = ".") -> str:
         return f"[error] invalid regex: {exc}"
     hits = []
     truncated = False
-    files = [target] if target.is_file() else sorted(target.rglob("*.py"))
+    files = [target] if target.is_file() else source_files(target)
     for f in files:
-        if any(part.startswith(".") or part == "__pycache__" for part in f.parts):
+        rel = f.relative_to(workdir)
+        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
             continue
-        rel = f.resolve().relative_to(workdir)
-        for i, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        try:
+            data = f.read_bytes()
+        except OSError:
+            if f == target:
+                raise
+            continue
+        if f != target and b"\0" in data:
+            continue
+        for i, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
             if rx.search(line):
                 snippet = line.strip()
                 if len(snippet) > GREP_LINE_CHARS:
@@ -258,7 +312,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "grep",
-            "description": "Regex search across .py files.",
+            "description": "Regex search in source files or a given file.",
             "parameters": {
                 "type": "object",
                 "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
@@ -270,19 +324,24 @@ TOOL_SCHEMAS = [
 
 
 def dispatch_tool(
-    workdir: Path, name: str, args: dict, *, pipefail: bool = False, env: dict | None = None
+    workdir: Path, name: str, args: dict, *, pipefail: bool = False, env: dict | None = None,
+    bash_timeout: float | None = None,
 ) -> str:
     workdir = Path(workdir).resolve()
     try:
-        return _dispatch_tool(workdir, name, args, pipefail=pipefail, env=env)
+        return _dispatch_tool(workdir, name, args, pipefail=pipefail, env=env, bash_timeout=bash_timeout)
     except Exception as exc:
         return f"[error] {type(exc).__name__}: {exc}"
 
 
-def _dispatch_tool(workdir: Path, name: str, args: dict, *, pipefail: bool, env: dict | None) -> str:
+def _dispatch_tool(
+    workdir: Path, name: str, args: dict, *, pipefail: bool, env: dict | None,
+    bash_timeout: float | None = None,
+) -> str:
     if name == "bash":
         command = args.get("command") or args.get("cmd", "")
-        return tool_bash(workdir, command, pipefail=pipefail, env=env)
+        timeout = BASH_TIMEOUT if bash_timeout is None else min(BASH_TIMEOUT, bash_timeout)
+        return tool_bash(workdir, command, timeout=timeout, pipefail=pipefail, env=env)
     if name == "read":
         return tool_read(
             workdir,
