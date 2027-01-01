@@ -2,6 +2,8 @@
 
 ## v0.3.0 — candidate
 
+- Configure the total context window and maximum reply with `--context-window` and `--max-tokens` or the corresponding `HLB_CONTEXT_WINDOW` and `HLB_MAX_OUTPUT_TOKENS` variables. Fit each reply to the estimated space and reject truncated completions.
+- Send a bearer token with `--api-key-env NAME`, `HARN355_API_KEY` or `--api-key`. Keep credentials out of saved settings, redirect headers and tool and verifier environments.
 - Select `checked` or `efficient` with `--strategy` independently of the model profile. Keep `classic` as the default until a live comparison establishes the trade-offs.
 - Ask for a missing or failed post-edit shell check at most once per attempt. Record each rejected stop in the trace and count it against the model budget.
 - Batch independent lookups in `efficient` when the model emits several calls. Reuse matching successful lookups only within an uninterrupted sequence of reads and searches.

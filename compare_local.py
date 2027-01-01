@@ -2,11 +2,12 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-from cli import PROFILES, positive_int
+from cli import PROFILES, add_request_args, positive_int, resolve_api_key
 from harness import STRATEGIES
 
 ROOT = Path(__file__).resolve().parent
@@ -45,9 +46,11 @@ def compare(out: Path, attempts: int) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--base-url", default=PROFILES["qwen-local"]["base_url"])
+    add_request_args(parser)
+    parser.set_defaults(base_url=PROFILES["qwen-local"]["base_url"])
     parser.add_argument("--attempts", type=positive_int, default=3)
     args = parser.parse_args()
+    env = {**os.environ, "HARN355_API_KEY": resolve_api_key(parser, args)}
     for strategy in STRATEGIES:
         command = [
             sys.executable, str(ROOT / "eval.py"), "--profile", "qwen-local",
@@ -55,7 +58,11 @@ def main():
             "--out", str(args.out / strategy), "--attempts", str(args.attempts),
             "--repo", str(REPO), "--tasks", str(TASKS),
         ]
-        run = subprocess.run(command, stdout=sys.stderr)
+        if args.context_window is not None:
+            command.extend(["--context-window", str(args.context_window)])
+        if args.max_tokens is not None:
+            command.extend(["--max-tokens", str(args.max_tokens)])
+        run = subprocess.run(command, stdout=sys.stderr, env=env)
         if run.returncode:
             parser.exit(1, f"Comparison paused at {strategy}. See evaluator output above.\n")
     report = compare(args.out, args.attempts)

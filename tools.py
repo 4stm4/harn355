@@ -41,8 +41,11 @@ def _resolve(workdir: Path, rel_path: str) -> Path:
     return p
 
 
-def _bash_env(workdir: Path) -> dict:
-    env = os.environ.copy()
+def task_environment(workdir: Path, api_key: str | None = None) -> dict:
+    """Keep model credentials out of both tool and verifier subprocesses."""
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("HARN355_API_KEY", "OPENAI_API_KEY")
+           and (api_key == "local" or value != api_key)}
     venv_bin = workdir / ".venv" / "bin"
     if venv_bin.is_dir():
         env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
@@ -67,7 +70,8 @@ def _pipe_exit_warning(command: str) -> str:
 
 
 def tool_bash(
-    workdir: Path, command: str, timeout: float = 120, *, pipefail: bool = False
+    workdir: Path, command: str, timeout: float = 120, *, pipefail: bool = False,
+    env: dict | None = None,
 ) -> str:
     if not isinstance(command, str) or not command.strip():
         return "[error] bash requires a non-empty command"
@@ -83,7 +87,7 @@ def tool_bash(
             text=True,
             errors="replace",
             start_new_session=True,
-            env=_bash_env(workdir),
+            env=task_environment(workdir) if env is None else env,
         )
         out, _ = proc.communicate(timeout=timeout)
         rc = proc.returncode
@@ -265,18 +269,20 @@ TOOL_SCHEMAS = [
 ]
 
 
-def dispatch_tool(workdir: Path, name: str, args: dict, *, pipefail: bool = False) -> str:
+def dispatch_tool(
+    workdir: Path, name: str, args: dict, *, pipefail: bool = False, env: dict | None = None
+) -> str:
     workdir = Path(workdir).resolve()
     try:
-        return _dispatch_tool(workdir, name, args, pipefail=pipefail)
+        return _dispatch_tool(workdir, name, args, pipefail=pipefail, env=env)
     except Exception as exc:
         return f"[error] {type(exc).__name__}: {exc}"
 
 
-def _dispatch_tool(workdir: Path, name: str, args: dict, *, pipefail: bool) -> str:
+def _dispatch_tool(workdir: Path, name: str, args: dict, *, pipefail: bool, env: dict | None) -> str:
     if name == "bash":
         command = args.get("command") or args.get("cmd", "")
-        return tool_bash(workdir, command, pipefail=pipefail)
+        return tool_bash(workdir, command, pipefail=pipefail, env=env)
     if name == "read":
         return tool_read(
             workdir,

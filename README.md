@@ -2,7 +2,7 @@
 
 A small Python coding agent for OpenAI-compatible chat endpoints with native tool calls. Run a task in a working directory, or compare repeated attempts on fresh copies of a checkout.
 
-**v0.3.0** adds two optional execution strategies and a small [local comparison](#compare-strategies-with-qwen). See the [changelog](CHANGELOG.md).
+**v0.3.0** adds [authenticated endpoints and context limits](#headless-run-with-a-custom-endpoint), two optional execution strategies and a small [local comparison](#compare-strategies-with-qwen). See the [changelog](CHANGELOG.md).
 
 ## Quick start
 
@@ -28,7 +28,7 @@ OLLAMA_HOST=127.0.0.1:11435 ollama pull qwen3.5:9b-q4_K_M
 
 workdir="$(mktemp -d)"
 printf 'def add(a, b):\n    return a - b\n' > "$workdir/calc.py"
-python3 cli.py --profile qwen-local --strategy efficient --workdir "$workdir" \
+python3 cli.py --profile qwen-local --context-window 32768 --strategy efficient --workdir "$workdir" \
   --prompt 'Fix add in calc.py. Run a Python assertion to check that add(2, 3) equals 5.'
 (cd "$workdir" && python3 -c 'from calc import add; assert add(2, 3) == 5')
 ```
@@ -44,9 +44,26 @@ Both `cli.py` and `eval.py` accept the same model options.
 | `v2` (default) | `http://127.0.0.1:8080/v1` | `4stm4/Muse-Glimmer-1.5-27B-Text-EN-RU-MLX-4bit` | 1,024 | omitted |
 | `qwen-local` | `http://127.0.0.1:11435/v1` | `qwen3.5:9b-q4_K_M` | 4,096 | `none` |
 
-Override individual settings with `--base-url`, `--model`, `--max-tokens`, and `--reasoning-effort`. For an Ollama instance on its usual port, pass `--base-url http://127.0.0.1:11434/v1`. The server sets the context window. The output limit applies to each model reply.
+Override individual settings with `--base-url`, `--model`, `--max-tokens`, and `--reasoning-effort`. For an Ollama instance on its usual port, pass `--base-url http://127.0.0.1:11434/v1`. Use `--context-window` to match the context length configured on the server.
 
 The agent has four tools, `bash`, `read`, `edit`, and `grep`. It defaults to 12 model turns. Use `--max-turns` to change the budget. Both profiles compact older tool results after two turns, keeping edit diffs and the latest reads of edited files or files in the last traceback. Use `--no-compact` for append-only history and `--trace PATH` on the single-task CLI to save a new JSONL trace.
+
+### Headless run with a custom endpoint
+
+On Linux, check out a full commit SHA and run `cli.py` from that checkout with Python 3.10+ and Bash. The three runtime files are `cli.py`, `harness.py` and `tools.py`. The only required service is the model endpoint. The command below uses the default profile, so the proxy can choose reasoning effort. Supply the variables in the runner and give the agent an isolated task directory.
+
+```bash
+python3 /opt/harn355/cli.py --strategy classic --workdir "$TASK_DIR" --prompt "$TASK" \
+  --base-url "$OPENAI_BASE_URL" --model "$MODEL" --api-key-env OPENAI_API_KEY \
+  --context-window "$HLB_CONTEXT_WINDOW" --max-tokens "$HLB_MAX_OUTPUT_TOKENS"
+```
+
+Use an API root including `/v1` and a model that supports Chat Completions with tool calls. Use HTTPS for remote credentials. Keep keys out of URLs. These options work with `cli.py`, `eval.py` and `compare_local.py`.
+
+- **Authorization.** By default harn355 reads `HARN355_API_KEY`, falling back to the local placeholder `local` when unset. Use `--api-key-env NAME` to require a specific variable. Other provider keys such as `OPENAI_API_KEY` require explicit selection. The alternative `--api-key TOKEN` exposes the value in process listings and potentially shell history. Prefer the environment option. Only the HTTP Authorization header carries the token. It is excluded from the saved configuration and can rotate between attempts. Keep the process isolated even with credential filtering in tool and verifier environments.
+- **Limits.** Explicit flags override `HLB_CONTEXT_WINDOW` and `HLB_MAX_OUTPUT_TOKENS`. With no window, the profile or configured output cap applies directly. With a window, each request uses the smaller of the reply cap and the estimated remaining space. Equal window and reply limits are valid. The window controls local budgeting and leaves the server configuration unchanged.
+- **Estimation.** For an unchanged prefix, harn355 uses the previous response's `usage.prompt_tokens` when available. It budgets one token per new UTF-8 byte plus framing overhead. A changed prefix or missing usage triggers a full estimate including tool schemas. This can leave unused room. The endpoint's tokenizer and chat template determine actual usage. Traces record `context_window`, `estimated_prompt_tokens` and `request_max_tokens` when enabled.
+- **Overflow.** Near the limit the agent may fold older tool results one turn earlier, keeping the newest batch, edit diffs and protected reads. `--no-compact` keeps all messages. An exhausted estimate stops before the next chat request. A reply with `finish_reason=length` stops before executing partial tool calls. Both conditions pause local evaluation and leave the attempt unscored.
 
 ### Execution strategies
 

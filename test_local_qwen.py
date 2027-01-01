@@ -141,6 +141,20 @@ class LocalQwenTests(unittest.TestCase):
         self.assertEqual(len(self.server.posts), 1)
         self.assertEqual(self.runs.read_bytes(), original)
 
+    def test_context_limit_is_pinned_on_resume_and_overflow_is_unscored(self):
+        self.server.replies = [{"content": "Done"}]
+        paused = self.evaluate("--context-window", "64", "--out", "small")
+        self.assertNotEqual(paused.returncode, 0)
+        self.assertIn("Context window exhausted", paused.stderr)
+        self.assertFalse(self.server.posts)
+        self.assertEqual((self.root / "small" / "runs.jsonl").read_bytes(), b"")
+        self.assertEqual(self.evaluate("--context-window", "8192").returncode, 0)
+        summary = json.loads(self.runs.with_name("summary.json").read_text())
+        self.assertEqual(summary["context_window"], 8192)
+        changed = self.evaluate("--context-window", "16384")
+        self.assertIn("configuration changed", changed.stderr)
+        self.assertEqual(len(self.server.posts), 1)
+
     def test_strategy_accounting_and_resume(self):
         fix = tool("fix", "edit", path="answer.py", old_string="= 0", new_string="= 42")
         self.server.replies = [

@@ -9,8 +9,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from cli import add_agent_args, agent_options, positive_int
-from harness import ModelError, __version__, run_agent
+from cli import add_agent_args, agent_options, positive_int, resolve_api_key
+from harness import ModelError, __version__, model_request, run_agent
+from tools import task_environment
 
 COPY_IGNORE = shutil.ignore_patterns(
     ".git",
@@ -112,7 +113,7 @@ def _trace_tool_error(trace_path: Path) -> bool:
     return False
 
 
-def _host_state(base_url: str, requested_model: str) -> dict:
+def _host_state(base_url: str, requested_model: str, api_key: str) -> dict:
     state = {
         "ts": __import__("datetime").datetime.now().astimezone().isoformat(timespec="seconds"),
         "loadavg": list(os.getloadavg()),
@@ -123,14 +124,15 @@ def _host_state(base_url: str, requested_model: str) -> dict:
     try:
         import urllib.request
 
-        with urllib.request.urlopen(f"{base_url.rstrip('/')}/models", timeout=8) as resp:
+        req = model_request(f"{base_url.rstrip('/')}/models", api_key)
+        with urllib.request.urlopen(req, timeout=8) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         models = payload.get("data") or []
         state["server_ok"] = True
         if any(m.get("id") == requested_model for m in models):
             state["model"] = requested_model
     except Exception as exc:
-        state["server_error"] = f"{type(exc).__name__}: {exc}"
+        state["server_error"] = type(exc).__name__
     return state
 
 
@@ -142,6 +144,7 @@ def main() -> None:
     ap.add_argument("--out", default="./eval_out")
     ap.add_argument("--attempts", type=positive_int, default=3)
     args = ap.parse_args()
+    api_key = resolve_api_key(ap, args)
     options = agent_options(args)
 
     repo = Path(args.repo).resolve()
@@ -183,7 +186,7 @@ def main() -> None:
         config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
     start_path = out_dir / "host_state_start.json"
-    host_state_now = _host_state(options["base_url"], options["model"])
+    host_state_now = _host_state(options["base_url"], options["model"], api_key)
     host_state_resume = None
     if start_path.is_file():
         host_state_start = json.loads(start_path.read_text(encoding="utf-8"))
@@ -221,7 +224,7 @@ def main() -> None:
                     if trace_path.is_symlink():
                         ap.error("trace path must not be a symlink")
                     try:
-                        res = run_agent(wd, t["prompt"], trace_path=trace_path, **options)
+                        res = run_agent(wd, t["prompt"], trace_path=trace_path, api_key=api_key, **options)
                         after = _snapshot_py(wd)
                         chk = subprocess.run(
                             ["bash", "-o", "pipefail", "-c", t["verify_cmd"]],
@@ -230,10 +233,7 @@ def main() -> None:
                             stderr=subprocess.STDOUT,
                             text=True,
                             timeout=120,
-                            env={
-                                **os.environ,
-                                "PATH": f"{wd / '.venv' / 'bin'}:{os.environ.get('PATH', '')}",
-                            },
+                            env=task_environment(wd, api_key),
                         )
                         passed = chk.returncode == 0
                         patch_diff_chars = _patch_diff_chars(before, after)
@@ -362,7 +362,7 @@ def main() -> None:
         "fail_tool_error_share": round(100.0 * fail_tool / len(fails), 2) if fails else 0.0,
         "host_state_start": host_state_start,
         "host_state_resume": host_state_resume,
-        "host_state_end": _host_state(options["base_url"], options["model"]),
+        "host_state_end": _host_state(options["base_url"], options["model"], api_key),
         "tokens_in_before_compress": BASELINE_TOKENS_IN,
         "tokens_in_after_compress": after_tokens,
         "by_task": by_task,

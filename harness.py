@@ -5,10 +5,10 @@ import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from tools import TOOL_SCHEMAS, dispatch_tool
+from tools import TOOL_SCHEMAS, dispatch_tool, task_environment
 
 __version__ = "0.3.0"
 
@@ -49,6 +49,7 @@ class ModelError(RuntimeError):
 @dataclass
 class _RunState:
     strategy: str
+    tool_env: dict = field(repr=False)
     post_edit_shell: str = "no_edit"
     pre_stop_rejections: int = 0
     tool_calls: int = 0
@@ -103,7 +104,7 @@ class _RunState:
                 first = lookups[key]
                 return args, f"[same result as {first} in this batch]", first
 
-        out = dispatch_tool(workdir, fn, args, pipefail=self.strategy != "classic")
+        out = dispatch_tool(workdir, fn, args, pipefail=self.strategy != "classic", env=self.tool_env)
         if key and not out.startswith("[error]"):
             lookups[key] = call["id"]
         return args, out, None
@@ -132,6 +133,16 @@ def _validate_batch(calls: list, prior: dict) -> None:
         raise ModelError("Ambiguous tool call ID")
 
 
+def model_request(url: str, api_key: str, payload: dict | None = None) -> urllib.request.Request:
+    req = urllib.request.Request(url)
+    # urllib copies ordinary headers when following redirects, even across hosts.
+    req.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    if payload is not None:
+        req.data = json.dumps(payload).encode("utf-8")
+        req.add_header("Content-Type", "application/json")
+    return req
+
+
 def _post_chat(
     base_url: str, model: str, messages: list, temperature: float, api_key: str,
     *, max_tokens: int = DEFAULT_MAX_TOKENS, reasoning_effort: str | None = None,
@@ -146,19 +157,15 @@ def _post_chat(
     }
     if reasoning_effort is not None:
         payload["reasoning_effort"] = reasoning_effort
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-    )
+    req = model_request(f"{base_url.rstrip('/')}/chat/completions", api_key, payload)
     for attempt in range(1, CHAT_RETRIES + 1):
         try:
             with urllib.request.urlopen(req, timeout=CHAT_TIMEOUT_S) as resp:
                 data = json.loads(resp.read())
-            message = data["choices"][0]["message"]
+            choice = data["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise ModelError(f"Model response truncated at the reply limit (max_tokens={max_tokens})")
+            message = choice["message"]
             if not isinstance(message, dict) or not (message.get("tool_calls") or message.get("content")):
                 raise ModelError("Expected text or tool calls from the model endpoint")
             return data
@@ -167,7 +174,7 @@ def _post_chat(
             exc.close()
             if exc.code < 500 or attempt >= CHAT_RETRIES:
                 raise ModelError(f"Model endpoint returned HTTP {exc.code}") from exc
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ModelError("Invalid chat completion response") from exc
         except OSError as exc:
             if attempt >= CHAT_RETRIES:
@@ -259,15 +266,17 @@ def _compact_messages(
     current_turn: int,
     tool_meta: dict,
     protected_read_ids: set[str] | None = None,
+    *,
+    keep_turns: int = COMPACT_KEEP_TURNS,
 ) -> tuple[list, int, int]:
     """Return a copy of messages with old read/grep/bash outputs folded.
 
-    Full tool payloads stay for the last COMPACT_KEEP_TURNS completed turns.
+    Full tool payloads stay for the last keep_turns completed turns.
     Edit diffs are never compacted. Original messages are left unchanged.
     The latest read of a file that was edited or appeared in the last traceback
     is also kept, even if that read is older than the keep window.
     """
-    keep_from = current_turn - COMPACT_KEEP_TURNS
+    keep_from = current_turn - keep_turns
     protected_read_ids = protected_read_ids or set()
     compacted = []
     raw_chars = 0
@@ -308,6 +317,24 @@ def _compact_messages(
     return compacted, raw_chars, compact_chars
 
 
+def _estimate_prompt_tokens(messages: list, previous: list, previous_tokens: int) -> int:
+    """Use the server's count for an unchanged prefix, then budget new UTF-8 bytes.
+
+    No tokenizer is assumed. Chat templates vary, so allow extra framing room.
+    If compaction rewrote the prefix, include the full prompt and schemas again.
+    """
+    if previous_tokens > 0 and previous and messages[:len(previous)] == previous:
+        added = messages[len(previous):]
+        payload = added
+        measured = previous_tokens
+    else:
+        added = messages
+        payload = {"messages": messages, "tools": TOOL_SCHEMAS}
+        measured = 0
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return measured + len(encoded) + 64 + 8 * len(added)
+
+
 def _append_trace(trace_path: Path | None, row: dict) -> None:
     if trace_path is None:
         return
@@ -330,14 +357,17 @@ def run_agent(
     compact: bool = True,
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    context_window: int | None = None,
     reasoning_effort: str | None = None,
     strategy: str = "classic",
 ) -> dict:
     if strategy not in STRATEGIES:
         raise ValueError(f"Unknown strategy: {strategy!r}")
-    state = _RunState(strategy)
+    if max_tokens <= 0 or (context_window is not None and context_window <= 0):
+        raise ValueError("Model limits must be positive")
     t0 = time.monotonic()
     workdir = Path(workdir).resolve()
+    state = _RunState(strategy, task_environment(workdir, api_key))
     if trace_path is not None:
         trace_path = Path(trace_path)
         if trace_path.exists():
@@ -360,6 +390,8 @@ def run_agent(
     compacted_turns = 0
     edited_files: set[str] = set()
     traceback_files: set[str] = set()
+    previous_messages = []
+    prompt_tokens = 0
 
     for turn in range(1, max_turns + 1):
         turns = turn
@@ -374,12 +406,34 @@ def run_agent(
             send_messages = messages
             raw_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
             compact_chars = raw_chars
+        reply_limit = max_tokens
+        budget = {}
+        if context_window is not None:
+            estimate = _estimate_prompt_tokens(send_messages, previous_messages, prompt_tokens)
+            if compact and turn >= 3 and context_window - estimate < min(256, max_tokens):
+                # Under pressure keep the latest batch, edit diffs and protected reads.
+                smaller, _, chars = _compact_messages(
+                    messages, turn, tool_meta, protected, keep_turns=1
+                )
+                reduced = _estimate_prompt_tokens(smaller, previous_messages, prompt_tokens)
+                if reduced < estimate:
+                    send_messages, compact_chars, estimate = smaller, chars, reduced
+            reply_limit = min(max_tokens, context_window - estimate)
+            if reply_limit <= 0:
+                raise ModelError(
+                    f"Context window exhausted before turn {turn} "
+                    f"(estimated input {estimate}, window {context_window})"
+                )
+            # A shallow copy keeps append-only history from extending the measured prefix.
+            previous_messages = list(send_messages)
+            budget = {"context_window": context_window, "estimated_prompt_tokens": estimate,
+                      "request_max_tokens": reply_limit}
         compacted = compact_chars < raw_chars
         if compacted:
             compacted_turns += 1
         resp = _post_chat(
             base_url, model, send_messages, temperature, api_key,
-            max_tokens=max_tokens, reasoning_effort=reasoning_effort,
+            max_tokens=reply_limit, reasoning_effort=reasoning_effort,
         )
         usage = resp.get("usage") or {}
         prompt_tokens = int(usage.get("prompt_tokens", 0))
@@ -411,6 +465,7 @@ def run_agent(
                     "anti_collapse": False,
                     "latency_s": round(time.monotonic() - turn_t0, 3),
                     "finish": "gate" if gated else "stop",
+                    **budget,
                     "post_edit_shell": state.post_edit_shell,
                     "raw_chars": raw_chars,
                     "compact_chars": compact_chars,
@@ -495,6 +550,7 @@ def run_agent(
                     "anti_collapse": anti_collapse,
                     "latency_s": round(time.monotonic() - turn_t0, 3),
                     "finish": "tool_calls",
+                    **budget,
                     "args_preview": raw_args[:240],
                     "response_preview": out[:240],
                     "raw_chars": raw_chars,
