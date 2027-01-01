@@ -1,0 +1,79 @@
+"""Run a coding task in a working directory or share model settings with eval.py."""
+
+import argparse
+from pathlib import Path
+
+from harness import (
+    DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, ModelError, __version__, run_agent,
+)
+
+PROFILES = {
+    "v2": {
+        "base_url": DEFAULT_BASE_URL,
+        "model": DEFAULT_MODEL,
+        "max_tokens": DEFAULT_MAX_TOKENS,
+        "reasoning_effort": None,
+    },
+    "qwen-local": {
+        "base_url": "http://127.0.0.1:11435/v1",
+        "model": "qwen3.5:9b-q4_K_M",
+        "max_tokens": 4096,
+        "reasoning_effort": "none",
+    },
+}
+
+
+def positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return n
+
+
+def add_agent_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--version", action="version", version=f"harn355 {__version__}")
+    parser.add_argument("--profile", choices=PROFILES, default="v2",
+                        help="use v2 (default) or local Qwen on port 11435")
+    parser.add_argument("--base-url", help="OpenAI-compatible API root including /v1")
+    parser.add_argument("--model", help="override the profile's model ID")
+    parser.add_argument("--max-tokens", type=positive_int, help="output token limit per model call")
+    parser.add_argument("--reasoning-effort", help="send this reasoning_effort value to the server")
+    parser.add_argument("--max-turns", type=positive_int, default=12)
+    parser.add_argument("--compact", action=argparse.BooleanOptionalAction, default=True,
+                        help="compact older tool outputs (use --no-compact for append-only history)")
+
+
+def agent_options(args: argparse.Namespace) -> dict:
+    options = PROFILES[args.profile].copy()
+    for name in options:
+        value = getattr(args, name)
+        if value is not None:
+            options[name] = value
+    options["base_url"] = options["base_url"].rstrip("/")
+    return dict(options, max_turns=args.max_turns, compact=args.compact)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run one task in place. The model can edit files and execute shell commands."
+    )
+    add_agent_args(parser)
+    parser.add_argument("--workdir", type=Path, required=True, help="disposable working directory")
+    parser.add_argument("--prompt", required=True, help="task to send to the model")
+    parser.add_argument("--trace", type=Path, help="write a JSONL trace to a new path")
+    args = parser.parse_args()
+    if not args.workdir.is_dir():
+        parser.error("--workdir must be an existing directory")
+    if args.trace and (args.trace.exists() or args.trace.is_symlink()):
+        parser.error("--trace already exists, choose a new path")
+    try:
+        result = run_agent(args.workdir, args.prompt, trace_path=args.trace, **agent_options(args))
+    except ModelError as exc:
+        parser.exit(1, f"{exc}\n")
+    if result["hit_max_turns"]:
+        parser.exit(1, "Turn limit reached without a final answer.\n")
+    print(result["final_text"])
+
+
+if __name__ == "__main__":
+    main()

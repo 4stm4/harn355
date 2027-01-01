@@ -9,13 +9,17 @@ from pathlib import Path
 
 from tools import TOOL_SCHEMAS, dispatch_tool
 
+__version__ = "0.2.0"
+
 SYSTEM_PROMPT = (
     "You are a minimal coding agent. Solve the task with the fewest tool calls. "
     "Use grep/read to locate code, edit to make minimal unique replacements (inspect returned diff), "
     "and bash to run targeted tests. Never guess paths. Stop and summarize once tests pass."
 )
 
+DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_MODEL = "4stm4/Muse-Glimmer-1.5-27B-Text-EN-RU-MLX-4bit"
+DEFAULT_MAX_TOKENS = 1024
 COMPACT_KEEP_TURNS = 2
 COMPACT_TOOLS = frozenset({"read", "grep", "bash"})
 CHAT_TIMEOUT_S = 600
@@ -25,15 +29,24 @@ _PY_PATH_RE = re.compile(r"([\w./-]+\.py)")
 _TRACEBACK_MARKERS = ("Traceback", "FAILURES", "AssertionError", "FAILED")
 
 
-def _post_chat(base_url: str, model: str, messages: list, temperature: float, api_key: str) -> dict:
+class ModelError(RuntimeError):
+    """The model endpoint could not provide a usable response."""
+
+
+def _post_chat(
+    base_url: str, model: str, messages: list, temperature: float, api_key: str,
+    *, max_tokens: int = DEFAULT_MAX_TOKENS, reasoning_effort: str | None = None,
+) -> dict:
     payload = {
         "model": model,
         "messages": messages,
         "tools": TOOL_SCHEMAS,
         "tool_choice": "auto",
         "temperature": temperature,
-        "max_tokens": 1024,
+        "max_tokens": max_tokens,
     }
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -42,18 +55,25 @@ def _post_chat(base_url: str, model: str, messages: list, temperature: float, ap
             "Authorization": f"Bearer {api_key}",
         },
     )
-    last_exc: Exception | None = None
     for attempt in range(1, CHAT_RETRIES + 1):
         try:
             with urllib.request.urlopen(req, timeout=CHAT_TIMEOUT_S) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (TimeoutError, urllib.error.URLError, OSError) as exc:
-            last_exc = exc
+                data = json.loads(resp.read())
+            message = data["choices"][0]["message"]
+            if not isinstance(message, dict) or not (message.get("tool_calls") or message.get("content")):
+                raise ModelError("Expected text or tool calls from the model endpoint")
+            return data
+        except urllib.error.HTTPError as exc:
+            # HTTPError is a URLError. Never retry a quota or client error.
+            exc.close()
+            if exc.code < 500 or attempt >= CHAT_RETRIES:
+                raise ModelError(f"Model endpoint returned HTTP {exc.code}") from exc
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ModelError("Invalid chat completion response") from exc
+        except OSError as exc:
             if attempt >= CHAT_RETRIES:
-                break
-            time.sleep(2)
-    assert last_exc is not None
-    raise last_exc
+                raise ModelError(f"Model endpoint unavailable ({type(exc).__name__})") from exc
+        time.sleep(2)
 
 
 def _cached_tokens(usage: dict) -> int | None:
@@ -200,7 +220,7 @@ def _append_trace(trace_path: Path | None, row: dict) -> None:
 def run_agent(
     workdir: Path,
     task_prompt: str,
-    base_url: str = "http://192.168.88.52:8080/v1",
+    base_url: str = DEFAULT_BASE_URL,
     model: str = DEFAULT_MODEL,
     api_key: str = "local",
     max_turns: int = 12,
@@ -209,6 +229,9 @@ def run_agent(
     price_out_per_m: float = 0.0,
     trace_path: Path | None = None,
     compact: bool = True,
+    *,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    reasoning_effort: str | None = None,
 ) -> dict:
     t0 = time.monotonic()
     workdir = Path(workdir).resolve()
@@ -251,7 +274,10 @@ def run_agent(
         compacted = compact_chars < raw_chars
         if compacted:
             compacted_turns += 1
-        resp = _post_chat(base_url, model, send_messages, temperature, api_key)
+        resp = _post_chat(
+            base_url, model, send_messages, temperature, api_key,
+            max_tokens=max_tokens, reasoning_effort=reasoning_effort,
+        )
         usage = resp.get("usage") or {}
         prompt_tokens = int(usage.get("prompt_tokens", 0))
         completion_tokens = int(usage.get("completion_tokens", 0))
@@ -288,14 +314,21 @@ def run_agent(
             )
             break
 
-        for tc in tool_calls:
+        for index, tc in enumerate(tool_calls):
             fn = tc["function"]["name"]
-            raw_args = tc["function"].get("arguments") or "{}"
+            raw_args = tc["function"].get("arguments", "{}")
+            if not isinstance(raw_args, str):
+                raw_args = json.dumps(raw_args)
+                tc["function"]["arguments"] = raw_args
             try:
                 args = json.loads(raw_args)
             except json.JSONDecodeError:
+                args = None
+            if isinstance(args, dict):
+                out = dispatch_tool(workdir, fn, args)
+            else:
                 args = {}
-            out = dispatch_tool(workdir, fn, args)
+                out = "[error] tool arguments must be a JSON object"
             path = args.get("path") or args.get("file_path") or ""
             if fn == "edit" and path:
                 edited_files.add(_norm_repo_path(path))
@@ -344,9 +377,10 @@ def run_agent(
                     "args_chars": len(raw_args),
                     "response_chars": len(out),
                     "raw_len": len(out),
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "cached_tokens": cached_tokens,
+                    # The provider reports usage once for the entire batch.
+                    "prompt_tokens": prompt_tokens if index == 0 else 0,
+                    "completion_tokens": completion_tokens if index == 0 else 0,
+                    "cached_tokens": cached_tokens if index == 0 or cached_tokens is None else 0,
                     "cached_tokens_present": cached_tokens is not None,
                     "anti_collapse": anti_collapse,
                     "latency_s": round(time.monotonic() - turn_t0, 3),
